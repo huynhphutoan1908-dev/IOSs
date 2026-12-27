@@ -1,0 +1,31 @@
+name: Build fluoriteredirect.dylib
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile arm64 dylib
+        run: |
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=14.0 \
+            -shared \
+            -fobjc-arc \
+            -framework Foundation \
+            -Wl,-install_name,@rpath/fluoriteredirect.dylib \
+            -o fluoriteredirect.dylib \
+            fluoriteredirect.m
+          codesign -f -s - fluoriteredirect.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluoriteredirect-dylib
+          path: fluoriteredirect.dylib
