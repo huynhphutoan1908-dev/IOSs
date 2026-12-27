@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile arm64 dylib
+      - name: Compile arm64 dylibs
         run: |
           xcrun --sdk iphoneos clang \
             -arch arm64 \
@@ -24,8 +24,22 @@ jobs:
             fluoriteredirect.m
           codesign -f -s - fluoriteredirect.dylib
 
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=14.0 \
+            -shared \
+            -fobjc-arc \
+            -framework Foundation \
+            -framework UIKit \
+            -Wl,-install_name,@rpath/hunterredirect.dylib \
+            -o hunterredirect.dylib \
+            hunterredirect.m
+          codesign -f -s - hunterredirect.dylib
+
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
           name: fluoriteredirect-dylib
-          path: fluoriteredirect.dylib
+          path: |
+            fluoriteredirect.dylib
+            hunterredirect.dylib
