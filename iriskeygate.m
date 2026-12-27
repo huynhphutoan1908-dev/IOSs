@@ -6,12 +6,11 @@ static NSString *const kGetKeyUrl  = @"https://iris-key.huynhphutoan1982.workers
 static NSString *const kSavedKeyPref = @"iris_saved_key_v1";
 
 static BOOL g_verified = NO;
-static BOOL g_prompting = NO;
+static UIViewController *g_gateVC = nil;
 
 static NSString *iris_hwid(void) {
     NSString *idfv = [[[UIDevice currentDevice] identifierForVendor] UUIDString];
-    if (idfv && idfv.length > 0) return idfv;
-    return @"IOS-UNKNOWN-HWID";
+    return (idfv && idfv.length > 0) ? idfv : @"IOS-UNKNOWN-HWID";
 }
 
 static NSString *normalize_key(NSString *raw) {
@@ -26,33 +25,150 @@ static NSString *normalize_key(NSString *raw) {
     return s;
 }
 
-static UIViewController *top_vc(void) {
-    UIWindow *win = nil;
+static UIWindow *active_window(void) {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (scene.activationState == UISceneActivationStateForegroundActive && [scene isKindOfClass:[UIWindowScene class]]) {
             for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.isKeyWindow) { win = w; break; }
+                if (w.isKeyWindow) return w;
             }
-            if (!win && ((UIWindowScene *)scene).windows.count > 0) {
-                win = ((UIWindowScene *)scene).windows.firstObject;
+            if (((UIWindowScene *)scene).windows.count > 0) {
+                return ((UIWindowScene *)scene).windows.firstObject;
             }
-            if (win) break;
         }
     }
-    if (!win) win = [UIApplication sharedApplication].keyWindow;
-    UIViewController *vc = win.rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    return vc;
+    return [UIApplication sharedApplication].keyWindow;
 }
 
-static void show_key_prompt(NSString *errMsg);
+static void show_toast(NSString *text) {
+    UIWindow *win = active_window();
+    if (!win) return;
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = [NSString stringWithFormat:@"  %@  ", text];
+    lbl.textColor = [UIColor whiteColor];
+    lbl.backgroundColor = [UIColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:0.95];
+    lbl.font = [UIFont boldSystemFontOfSize:13];
+    lbl.textAlignment = NSTextAlignmentCenter;
+    lbl.layer.cornerRadius = 14;
+    lbl.clipsToBounds = YES;
+    [lbl sizeToFit];
+    CGFloat w = lbl.bounds.size.width + 24;
+    CGFloat h = 30;
+    lbl.frame = CGRectMake((win.bounds.size.width - w) * 0.5, 48, w, h);
+    lbl.alpha = 0;
+    [win addSubview:lbl];
+    [UIView animateWithDuration:0.25 animations:^{ lbl.alpha = 1.0; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.3 animations:^{ lbl.alpha = 0; } completion:^(BOOL f) { [lbl removeFromSuperview]; }];
+    });
+}
 
-static void verify_key(NSString *rawKey, BOOL fromSaved) {
+@interface IrisGateVC : UIViewController
+@property (nonatomic, strong) UITextField *keyField;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIButton *activateBtn;
+@end
+
+@implementation IrisGateVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:0.96];
+
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:1.0];
+    card.layer.cornerRadius = 16;
+    card.layer.borderWidth = 1.2;
+    card.layer.borderColor = [UIColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:0.65].CGColor;
+    [self.view addSubview:card];
+
+    UILabel *title = [[UILabel alloc] init];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.text = @"IRIS KEY SYSTEM";
+    title.textColor = [UIColor colorWithRed:0.22 green:0.65 blue:1.0 alpha:1.0];
+    title.font = [UIFont boldSystemFontOfSize:19];
+    title.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:title];
+
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusLabel.text = @"Kích hoạt key IRIS để mở khóa menu";
+    self.statusLabel.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+    self.statusLabel.font = [UIFont systemFontOfSize:13];
+    self.statusLabel.numberOfLines = 0;
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:self.statusLabel];
+
+    self.keyField = [[UITextField alloc] init];
+    self.keyField.translatesAutoresizingMaskIntoConstraints = NO;
+    self.keyField.placeholder = @"IRIS-XXXX-XXXX-XXXX";
+    self.keyField.textColor = [UIColor whiteColor];
+    self.keyField.backgroundColor = [UIColor colorWithRed:0.10 green:0.12 blue:0.17 alpha:1.0];
+    self.keyField.layer.cornerRadius = 10;
+    self.keyField.layer.borderWidth = 1.0;
+    self.keyField.layer.borderColor = [UIColor colorWithWhite:0.25 alpha:1.0].CGColor;
+    self.keyField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    self.keyField.textAlignment = NSTextAlignmentCenter;
+    self.keyField.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightBold];
+    NSString *clip = [UIPasteboard generalPasteboard].string;
+    if (clip && [[clip uppercaseString] hasPrefix:@"IRIS"]) {
+        self.keyField.text = normalize_key(clip);
+    }
+    [card addSubview:self.keyField];
+
+    self.activateBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.activateBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.activateBtn setTitle:@"Kích hoạt Key" forState:UIControlStateNormal];
+    [self.activateBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.activateBtn.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    self.activateBtn.backgroundColor = [UIColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:1.0];
+    self.activateBtn.layer.cornerRadius = 10;
+    [self.activateBtn addTarget:self action:@selector(onActivate) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:self.activateBtn];
+
+    UIButton *getBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    getBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [getBtn setTitle:@"Lấy Key / Xem UID" forState:UIControlStateNormal];
+    [getBtn setTitleColor:[UIColor colorWithRed:0.35 green:0.72 blue:1.0 alpha:1.0] forState:UIControlStateNormal];
+    getBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [getBtn addTarget:self action:@selector(onGetKey) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:getBtn];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:320],
+        [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:20],
+        [title.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [title.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [self.statusLabel.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:8],
+        [self.statusLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [self.keyField.topAnchor constraintEqualToAnchor:self.statusLabel.bottomAnchor constant:14],
+        [self.keyField.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [self.keyField.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [self.keyField.heightAnchor constraintEqualToConstant:42],
+        [self.activateBtn.topAnchor constraintEqualToAnchor:self.keyField.bottomAnchor constant:12],
+        [self.activateBtn.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [self.activateBtn.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [self.activateBtn.heightAnchor constraintEqualToConstant:42],
+        [getBtn.topAnchor constraintEqualToAnchor:self.activateBtn.bottomAnchor constant:8],
+        [getBtn.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
+        [getBtn.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+    ]];
+}
+
+- (void)verifyWithKey:(NSString *)rawKey fromSaved:(BOOL)fromSaved {
     NSString *key = normalize_key(rawKey);
     if (key.length == 0) {
-        show_key_prompt(nil);
+        self.statusLabel.text = @"Vui lòng nhập key IRIS.";
+        self.statusLabel.textColor = [UIColor colorWithRed:1.0 green:0.4 blue:0.4 alpha:1.0];
         return;
     }
+    self.activateBtn.enabled = NO;
+    self.statusLabel.text = @"Đang kiểm tra key...";
+    self.statusLabel.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
+
     NSString *hwid = iris_hwid();
     NSString *ek = [key stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
     NSString *eh = [hwid stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
@@ -60,9 +176,10 @@ static void verify_key(NSString *rawKey, BOOL fromSaved) {
 
     [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            g_prompting = NO;
+            self.activateBtn.enabled = YES;
             if (err || !data) {
-                show_key_prompt(@"Lỗi kết nối server key. Thử lại.");
+                self.statusLabel.text = @"Lỗi kết nối server key. Thử lại.";
+                self.statusLabel.textColor = [UIColor colorWithRed:1.0 green:0.4 blue:0.4 alpha:1.0];
                 return;
             }
             NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -70,59 +187,57 @@ static void verify_key(NSString *rawKey, BOOL fromSaved) {
                 g_verified = YES;
                 [[NSUserDefaults standardUserDefaults] setObject:key forKey:kSavedKeyPref];
                 [[NSUserDefaults standardUserDefaults] synchronize];
+                NSString *label = [json[@"label"] isKindOfClass:[NSString class]] ? json[@"label"] : @"Active";
+                [self dismissViewControllerAnimated:YES completion:^{
+                    g_gateVC = nil;
+                    show_toast([NSString stringWithFormat:@"IRIS Active • %@", label]);
+                }];
                 return;
             }
             if (fromSaved) {
                 [[NSUserDefaults standardUserDefaults] removeObjectForKey:kSavedKeyPref];
             }
             NSString *st = [json isKindOfClass:[NSDictionary class]] ? (json[@"status"] ?: @"invalid") : @"invalid";
-            show_key_prompt([NSString stringWithFormat:@"Key không hợp lệ (%@)", st]);
+            self.statusLabel.text = [NSString stringWithFormat:@"Key không hợp lệ (%@)", st];
+            self.statusLabel.textColor = [UIColor colorWithRed:1.0 green:0.4 blue:0.4 alpha:1.0];
         });
     }] resume];
 }
 
-static void show_key_prompt(NSString *errMsg) {
-    if (g_verified || g_prompting) return;
-    UIViewController *vc = top_vc();
+- (void)onActivate {
+    [self.keyField resignFirstResponder];
+    [self verifyWithKey:self.keyField.text fromSaved:NO];
+}
+
+- (void)onGetKey {
+    [[UIApplication sharedApplication] openURL:[NSURL URLWithString:kGetKeyUrl] options:@{} completionHandler:nil];
+}
+
+@end
+
+static void ensure_gate(NSString *autoVerifyKey) {
+    if (g_verified) return;
+    UIWindow *win = active_window();
+    UIViewController *vc = win.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
     if (!vc) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            show_key_prompt(errMsg);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ensure_gate(autoVerifyKey);
         });
         return;
     }
-    g_prompting = YES;
-
-    NSString *msg = errMsg ? [NSString stringWithFormat:@"%@\nNhập key IRIS để tiếp tục.", errMsg]
-                           : @"Nhập key IRIS để kích hoạt menu.";
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"IRIS Key System"
-                                                                   message:msg
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"IRIS-XXXX-XXXX-XXXX";
-        tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-        NSString *clip = [UIPasteboard generalPasteboard].string;
-        if (clip && [[clip uppercaseString] hasPrefix:@"IRIS"]) {
-            tf.text = normalize_key(clip);
-        }
-    }];
-
-    [alert addAction:[UIAlertAction actionWithTitle:@"Kích hoạt" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *val = alert.textFields.firstObject.text ?: @"";
-        g_prompting = NO;
-        verify_key(val, NO);
-    }]];
-
-    [alert addAction:[UIAlertAction actionWithTitle:@"Lấy Key" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        g_prompting = NO;
-        NSURL *u = [NSURL URLWithString:kGetKeyUrl];
-        [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            show_key_prompt(nil);
-        });
-    }]];
-
-    [vc presentViewController:alert animated:YES completion:nil];
+    if (!g_gateVC) {
+        IrisGateVC *gate = [[IrisGateVC alloc] init];
+        gate.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        gate.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+        g_gateVC = gate;
+        [vc presentViewController:gate animated:NO completion:^{
+            if (autoVerifyKey.length > 0) {
+                gate.keyField.text = autoVerifyKey;
+                [gate verifyWithKey:autoVerifyKey fromSaved:YES];
+            }
+        }];
+    }
 }
 
 __attribute__((constructor))
@@ -131,14 +246,10 @@ static void iris_gate_ctor(void) {
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
-        if (g_verified || g_prompting) return;
+        if (g_verified || g_gateVC) return;
         NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:kSavedKeyPref];
-        if (saved && saved.length > 0) {
-            verify_key(saved, YES);
-        } else {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                show_key_prompt(nil);
-            });
-        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ensure_gate(saved ?: @"");
+        });
     }];
 }
