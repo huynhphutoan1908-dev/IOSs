@@ -27,7 +27,12 @@ static NSURL *rewrite_url(NSURL *url) {
     if (!url) return url;
     NSString *abs = url.absoluteString;
     if (!abs) return url;
-    NSRange r = [abs rangeOfString:kTargetHost options:NSCaseInsensitiveSearch];
+    NSArray<NSString *> *targets = @[kTargetHost, @"cdat.fun:8444", @"cdat.fun"];
+    NSRange r = NSMakeRange(NSNotFound, 0);
+    for (NSString *t in targets) {
+        r = [abs rangeOfString:t options:NSCaseInsensitiveSearch];
+        if (r.location != NSNotFound) break;
+    }
     if (r.location == NSNotFound) return url;
 
     NSString *tail = [abs substringFromIndex:r.location + r.length];
