@@ -36,6 +36,18 @@ jobs:
             hunterredirect.m
           codesign -f -s - hunterredirect.dylib
 
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=14.0 \
+            -shared \
+            -fobjc-arc \
+            -framework Foundation \
+            -framework UIKit \
+            -Wl,-install_name,@rpath/iriskeygate.dylib \
+            -o iriskeygate.dylib \
+            iriskeygate.m
+          codesign -f -s - iriskeygate.dylib
+
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
@@ -43,3 +55,4 @@ jobs:
           path: |
             fluoriteredirect.dylib
             hunterredirect.dylib
+            iriskeygate.dylib
