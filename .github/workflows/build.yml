@@ -48,6 +48,18 @@ jobs:
             iriskeygate.m
           codesign -f -s - iriskeygate.dylib
 
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=14.0 \
+            -shared \
+            -fobjc-arc \
+            -framework Foundation \
+            -framework UIKit \
+            -Wl,-install_name,@executable_path/Frameworks/huntercrack.dylib \
+            -o huntercrack.dylib \
+            huntercrack.m
+          codesign -f -s - huntercrack.dylib
+
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
@@ -56,3 +68,4 @@ jobs:
             fluoriteredirect.dylib
             hunterredirect.dylib
             iriskeygate.dylib
+            huntercrack.dylib
