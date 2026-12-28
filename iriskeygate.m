@@ -1,15 +1,74 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <mach-o/dyld.h>
+#import <stdarg.h>
+#import <stdio.h>
+#import <string.h>
+#import <time.h>
 
 static NSString *const kVerifyBase = @"https://iris-key.huynhphutoan1982.workers.dev/verify";
 static NSString *const kGetKeyUrl  = @"https://iris-key.huynhphutoan1982.workers.dev/get";
-static NSString *const kSavedKeyPref = @"iris_saved_key_v1";
 
 static BOOL g_verified = NO;
 static double g_expiresAt = 0.0;
 static BOOL g_menuHooked = NO;
+static void **g_pSnprintf = NULL;
+static void **g_pVsnprintf = NULL;
 static UIViewController *g_gateVC = nil;
+
+static void rewrite_sub_time(char *str, size_t size) {
+    if (!g_verified || g_expiresAt <= 0.0 || !str || size == 0) return;
+    if (strstr(str, "days,") && strstr(str, "hours,") && strstr(str, "minutes,") && strstr(str, "seconds")) {
+        long long rem = (long long)(g_expiresAt - (double)time(NULL));
+        if (rem < 0) rem = 0;
+        long long d = rem / 86400;
+        long long h = (rem % 86400) / 3600;
+        long long m = (rem % 3600) / 60;
+        long long s = rem % 60;
+        if (strncmp(str, "Subscription time left: ", 24) == 0) {
+            snprintf(str, size, "Subscription time left: %lld days, %lld hours, %lld minutes, %lld seconds", d, h, m, s);
+        } else {
+            snprintf(str, size, "%lld days, %lld hours, %lld minutes, %lld seconds", d, h, m, s);
+        }
+    }
+}
+
+static int hook_vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
+    int r = vsnprintf(str, size, fmt, ap);
+    rewrite_sub_time(str, size);
+    return r;
+}
+
+static int hook_snprintf(char *str, size_t size, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(str, size, fmt, ap);
+    va_end(ap);
+    rewrite_sub_time(str, size);
+    return r;
+}
+
+static void hook_fluorite_time_ptrs(void) {
+    if (!g_pSnprintf) {
+        uint32_t count = _dyld_image_count();
+        for (uint32_t i = 0; i < count; i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (name && strstr(name, "libFluorite.dylib")) {
+                intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+                g_pSnprintf  = (void **)((uintptr_t)slide + 0x5e88e8);
+                g_pVsnprintf = (void **)((uintptr_t)slide + 0x5e89f0);
+                break;
+            }
+        }
+    }
+    if (g_pSnprintf && *g_pSnprintf != (void *)&hook_snprintf) {
+        *g_pSnprintf = (void *)&hook_snprintf;
+    }
+    if (g_pVsnprintf && *g_pVsnprintf != (void *)&hook_vsnprintf) {
+        *g_pVsnprintf = (void *)&hook_vsnprintf;
+    }
+}
 
 static NSString *iris_hwid(void) {
     NSString *idfv = [[[UIDevice currentDevice] identifierForVendor] UUIDString];
@@ -196,8 +255,9 @@ static void show_toast(NSString *text) {
                 } else {
                     g_expiresAt = [[NSDate date] timeIntervalSince1970] + 86400.0 * 3650.0;
                 }
+                hook_fluorite_time_ptrs();
                 g_verified = YES;
-                [[NSUserDefaults standardUserDefaults] setObject:key forKey:kSavedKeyPref];
+                [[NSUserDefaults standardUserDefaults] setObject:key forKey:@"iris_saved_key_v1"];
                 [[NSUserDefaults standardUserDefaults] synchronize];
                 NSString *label = [json[@"label"] isKindOfClass:[NSString class]] ? json[@"label"] : @"Active";
                 [self dismissViewControllerAnimated:YES completion:^{
@@ -207,7 +267,7 @@ static void show_toast(NSString *text) {
                 return;
             }
             if (fromSaved) {
-                [[NSUserDefaults standardUserDefaults] removeObjectForKey:kSavedKeyPref];
+                [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"iris_saved_key_v1"];
             }
             NSString *st = [json isKindOfClass:[NSDictionary class]] ? (json[@"status"] ?: @"invalid") : @"invalid";
             self.statusLabel.text = [NSString stringWithFormat:@"Key không hợp lệ (%@)", st];
@@ -255,6 +315,7 @@ static void ensure_gate(NSString *autoVerifyKey) {
 static IMP orig_drawInMTKView = NULL;
 static void hook_drawInMTKView(id self, SEL _cmd, id view) {
     if (!g_verified) return;
+    hook_fluorite_time_ptrs();
     if (g_expiresAt > 0 && [[NSDate date] timeIntervalSince1970] >= g_expiresAt) {
         g_verified = NO;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -286,7 +347,7 @@ static void iris_gate_ctor(void) {
                                                   usingBlock:^(NSNotification *note) {
         install_menu_hook();
         if (g_verified || g_gateVC) return;
-        NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:kSavedKeyPref];
+        NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"iris_saved_key_v1"];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             install_menu_hook();
             ensure_gate(saved ?: @"");
