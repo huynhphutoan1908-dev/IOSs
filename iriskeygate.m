@@ -1,9 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#import <mach-o/dyld.h>
-#import <mach/mach.h>
-#import <libkern/OSCacheControl.h>
 
 static NSString *const kVerifyBase = @"https://iris-key.huynhphutoan1982.workers.dev/verify";
 static NSString *const kGetKeyUrl  = @"https://iris-key.huynhphutoan1982.workers.dev/get";
@@ -11,45 +8,8 @@ static NSString *const kSavedKeyPref = @"iris_saved_key_v1";
 
 static BOOL g_verified = NO;
 static double g_expiresAt = 0.0;
-static BOOL g_expiryPatched = NO;
 static BOOL g_menuHooked = NO;
 static UIViewController *g_gateVC = nil;
-
-static double iris_get_expires_at(void) {
-    return g_expiresAt;
-}
-
-static void patch_fluorite_expiry(void) {
-    if (g_expiryPatched) return;
-    uint32_t count = _dyld_image_count();
-    intptr_t slide = 0;
-    BOOL found = NO;
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "libFluorite.dylib")) {
-            slide = _dyld_get_image_vmaddr_slide(i);
-            found = YES;
-            break;
-        }
-    }
-    if (!found) return;
-
-    uintptr_t target = (uintptr_t)slide + 0x2f4100;
-    vm_size_t pageSize = vm_page_size;
-    uintptr_t pageStart = target & ~(pageSize - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), pageStart, pageSize, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) return;
-
-    uint32_t *ins = (uint32_t *)target;
-    ins[0] = 0x58000050; // ldr x16, #8
-    ins[1] = 0xD61F0200; // br x16
-    uint64_t fnAddr = (uint64_t)&iris_get_expires_at;
-    memcpy(&ins[2], &fnAddr, sizeof(fnAddr));
-
-    vm_protect(mach_task_self(), pageStart, pageSize, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    sys_icache_invalidate((void *)target, 16);
-    g_expiryPatched = YES;
-}
 
 static NSString *iris_hwid(void) {
     NSString *idfv = [[[UIDevice currentDevice] identifierForVendor] UUIDString];
@@ -236,7 +196,6 @@ static void show_toast(NSString *text) {
                 } else {
                     g_expiresAt = [[NSDate date] timeIntervalSince1970] + 86400.0 * 3650.0;
                 }
-                patch_fluorite_expiry();
                 g_verified = YES;
                 [[NSUserDefaults standardUserDefaults] setObject:key forKey:kSavedKeyPref];
                 [[NSUserDefaults standardUserDefaults] synchronize];
