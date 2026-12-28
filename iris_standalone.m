@@ -3,6 +3,13 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#import <mach/mach.h>
+#import <sys/sysctl.h>
+#import <sys/stat.h>
+#import <unistd.h>
+#import <errno.h>
 #import <dlfcn.h>
 #import <math.h>
 #import <string.h>
@@ -269,7 +276,150 @@ static int collect_players_from_match(void *match, void **outPlayers, int maxPla
     return n;
 }
 
-#pragma mark - Anti-Ban Layer (Standalone)
+#pragma mark - Anti-Ban Layer (Standalone Mach-O GOT Rebinding + ObjC Swizzle)
+
+static BOOL is_hidden_path_or_dylib(const char *p) {
+    if (!p) return NO;
+    return (strstr(p, "iriskeygate") != NULL ||
+            strstr(p, "libsubstrate") != NULL ||
+            strstr(p, "ellekit") != NULL ||
+            strstr(p, "MobileSubstrate") != NULL ||
+            strstr(p, "/var/jb") != NULL ||
+            strstr(p, "Cydia.app") != NULL ||
+            strstr(p, "Sileo.app") != NULL ||
+            strstr(p, "/usr/sbin/sshd") != NULL);
+}
+
+static const char *(*orig_dyld_get_image_name)(uint32_t image_index) = NULL;
+static const char *hook_dyld_get_image_name(uint32_t image_index) {
+    const char *n = orig_dyld_get_image_name ? orig_dyld_get_image_name(image_index) : NULL;
+    if (is_hidden_path_or_dylib(n)) {
+        return "/usr/lib/libSystem.B.dylib";
+    }
+    return n;
+}
+
+static int (*orig_sysctl)(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) = NULL;
+static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    int ret = orig_sysctl ? orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : -1;
+    if (ret == 0 && name && namelen >= 3 && name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID && oldp && oldlenp && *oldlenp >= sizeof(struct kinfo_proc)) {
+        struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
+        kp->kp_proc.p_flag &= ~P_TRACED;
+    }
+    return ret;
+}
+
+static int (*orig_access)(const char *path, int amode) = NULL;
+static int hook_access(const char *path, int amode) {
+    if (is_hidden_path_or_dylib(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_access ? orig_access(path, amode) : -1;
+}
+
+static int (*orig_stat)(const char *path, struct stat *buf) = NULL;
+static int hook_stat(const char *path, struct stat *buf) {
+    if (is_hidden_path_or_dylib(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_stat ? orig_stat(path, buf) : -1;
+}
+
+static int (*orig_lstat)(const char *path, struct stat *buf) = NULL;
+static int hook_lstat(const char *path, struct stat *buf) {
+    if (is_hidden_path_or_dylib(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_lstat ? orig_lstat(path, buf) : -1;
+}
+
+typedef struct {
+    const char *name;
+    void *replacement;
+    void **replaced;
+} IrisRebind;
+
+static void rebind_symbols_in_image(const struct mach_header *mh, intptr_t slide, IrisRebind *rebinds, size_t count) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+    const uint8_t *cmd_ptr = (const uint8_t *)(mh64 + 1);
+
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    const struct segment_command_64 *linkedit = NULL;
+
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cmd_ptr;
+        if (lc->cmd == LC_SYMTAB) symtab = (const struct symtab_command *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dysymtab = (const struct dysymtab_command *)lc;
+        else if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkedit = seg;
+        }
+        cmd_ptr += lc->cmdsize;
+    }
+    if (!symtab || !dysymtab || !linkedit || dysymtab->nindirectsyms == 0) return;
+
+    uintptr_t linkedit_base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+    const struct nlist_64 *syms = (const struct nlist_64 *)(linkedit_base + symtab->symoff);
+    const char *strtab = (const char *)(linkedit_base + symtab->stroff);
+    const uint32_t *indirect_syms = (const uint32_t *)(linkedit_base + dysymtab->indirectsymoff);
+
+    cmd_ptr = (const uint8_t *)(mh64 + 1);
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cmd_ptr;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            BOOL isData = (strcmp(seg->segname, SEG_DATA) == 0);
+            BOOL isDataConst = (strcmp(seg->segname, SEG_DATA_CONST) == 0);
+            if (isData || isDataConst) {
+                const struct section_64 *secs = (const struct section_64 *)(seg + 1);
+                for (uint32_t j = 0; j < seg->nsects; j++) {
+                    uint32_t stype = secs[j].flags & SECTION_TYPE;
+                    if (stype != S_LAZY_SYMBOL_POINTERS && stype != S_NON_LAZY_SYMBOL_POINTERS) continue;
+                    if (secs[j].reserved1 + (secs[j].size / sizeof(void *)) > dysymtab->nindirectsyms) continue;
+
+                    void **ptrs = (void **)((uintptr_t)slide + secs[j].addr);
+                    uint32_t nptrs = (uint32_t)(secs[j].size / sizeof(void *));
+                    if (isDataConst && nptrs > 0) {
+                        vm_address_t pStart = (vm_address_t)ptrs & ~(vm_page_size - 1);
+                        vm_size_t pLen = (((vm_address_t)(ptrs + nptrs) + vm_page_size - 1) & ~(vm_page_size - 1)) - pStart;
+                        if (vm_protect(mach_task_self(), pStart, pLen, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+                            continue;
+                        }
+                    }
+                    for (uint32_t k = 0; k < nptrs; k++) {
+                        uint32_t sym_idx = indirect_syms[secs[j].reserved1 + k];
+                        if (sym_idx == INDIRECT_SYMBOL_ABS || sym_idx == INDIRECT_SYMBOL_LOCAL || sym_idx >= symtab->nsyms) continue;
+                        uint32_t str_off = syms[sym_idx].n_un.n_strx;
+                        if (str_off == 0) continue;
+                        const char *sname = strtab + str_off;
+                        if (sname[0] != '_') continue;
+                        for (size_t r = 0; r < count; r++) {
+                            if (strcmp(sname + 1, rebinds[r].name) == 0) {
+                                if (rebinds[r].replaced && !*rebinds[r].replaced && ptrs[k] != rebinds[r].replacement) {
+                                    *rebinds[r].replaced = ptrs[k];
+                                }
+                                ptrs[k] = rebinds[r].replacement;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cmd_ptr += lc->cmdsize;
+    }
+}
+
+static BOOL (*orig_fileExistsAtPath)(id self, SEL _cmd, NSString *path) = NULL;
+static BOOL hook_fileExistsAtPath(id self, SEL _cmd, NSString *path) {
+    if (path && is_hidden_path_or_dylib(path.UTF8String)) return NO;
+    return orig_fileExistsAtPath ? orig_fileExistsAtPath(self, _cmd, path) : NO;
+}
 
 static NSUncaughtExceptionHandler *g_prevExHandler = NULL;
 static void iris_safe_exception_handler(NSException *ex) {
@@ -280,8 +430,30 @@ static void iris_antiban_init(void) {
     static BOOL inited = NO;
     if (inited) return;
     inited = YES;
+
     g_prevExHandler = NSGetUncaughtExceptionHandler();
     NSSetUncaughtExceptionHandler(iris_safe_exception_handler);
+
+    Method fm = class_getInstanceMethod([NSFileManager class], @selector(fileExistsAtPath:));
+    if (fm) {
+        orig_fileExistsAtPath = (BOOL (*)(id, SEL, NSString *))method_setImplementation(fm, (IMP)hook_fileExistsAtPath);
+    }
+
+    IrisRebind rebinds[] = {
+        { "_dyld_get_image_name", (void *)hook_dyld_get_image_name, (void **)&orig_dyld_get_image_name },
+        { "sysctl",               (void *)hook_sysctl,               (void **)&orig_sysctl },
+        { "access",               (void *)hook_access,               (void **)&orig_access },
+        { "stat",                 (void *)hook_stat,                 (void **)&orig_stat },
+        { "lstat",                (void *)hook_lstat,                (void **)&orig_lstat },
+    };
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        if (strstr(name, "UnityFramework") || strstr(name, "DataDomeSDK") || strstr(name, "FreeFire.app/FreeFire")) {
+            rebind_symbols_in_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+        }
+    }
 }
 
 #pragma mark - Standalone ESP Overlay & Frame Loop
