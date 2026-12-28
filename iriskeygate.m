@@ -39,6 +39,8 @@ static const uintptr_t kRvaEspCounterCol   = 0x5f1a14; // float[4]
 static const uintptr_t kRvaEspCounterSize  = 0x5f1a24; // float (8..32)
 static const uintptr_t kRvaEspTextCol      = 0x5f1a28; // float[4]
 static const uintptr_t kRvaEspTextSize     = 0x5f1a38; // float (8..32)
+static const uintptr_t kRvaEspDistCol      = 0x5f1a3c; // float[4] (Distance ESP)
+static const uintptr_t kRvaEspDistSize     = 0x5f1a4c; // float (Distance ESP)
 
 static const uintptr_t kRvaMiscNoFog       = 0x5f1a50; // uint8_t
 static const uintptr_t kRvaMiscNoSpread    = 0x5f1a51; // uint8_t
@@ -55,9 +57,11 @@ static const uintptr_t kRvaSetStreamproof  = 0x5f1a68; // uint8_t
 static const uintptr_t kRvaSetSilentMode   = 0x5f1a69; // uint8_t
 static const uintptr_t kRvaSetLanguage     = 0x5f1a6c; // int32_t
 static const uintptr_t kRvaSetAccentCol    = 0x5f1aa4; // float[4]
+static const uintptr_t kRvaFluMtkView      = 0x5fd8c8; // id (MTKView*)
+static const uintptr_t kRvaFnApplyStreamproof = 0x376934; // void fn(id mtkView, BOOL on)
 
-static BOOL g_verified = NO;
-static time_t g_expiresAt = 0;
+static _Atomic BOOL g_verified = NO;
+static _Atomic time_t g_expiresAt = 0;
 static NSString *g_activeKey = @"";
 static BOOL g_menuHooked = NO;
 __weak static id g_fluMtkView = nil;
@@ -110,10 +114,10 @@ static inline UIColor *flu_get_col(uintptr_t rva) {
     uintptr_t b = flu_base();
     if (!b) return [UIColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:1.0];
     volatile float *f = (volatile float *)(b + rva);
-    CGFloat r = fmax(0.0, fmin(1.0, f[0]));
-    CGFloat g = fmax(0.0, fmin(1.0, f[1]));
-    CGFloat bl = fmax(0.0, fmin(1.0, f[2]));
-    CGFloat a = fmax(0.05, fmin(1.0, f[3]));
+    CGFloat r = isfinite(f[0]) ? fmax(0.0, fmin(1.0, f[0])) : 1.0;
+    CGFloat g = isfinite(f[1]) ? fmax(0.0, fmin(1.0, f[1])) : 1.0;
+    CGFloat bl = isfinite(f[2]) ? fmax(0.0, fmin(1.0, f[2])) : 1.0;
+    CGFloat a = isfinite(f[3]) ? fmax(0.0, fmin(1.0, f[3])) : 1.0;
     return [UIColor colorWithRed:r green:g blue:bl alpha:a];
 }
 static inline void flu_set_col(uintptr_t rva, CGFloat r, CGFloat g, CGFloat bl, CGFloat a) {
@@ -121,6 +125,22 @@ static inline void flu_set_col(uintptr_t rva, CGFloat r, CGFloat g, CGFloat bl, 
     if (!b) return;
     volatile float *f = (volatile float *)(b + rva);
     f[0] = (float)r; f[1] = (float)g; f[2] = (float)bl; f[3] = (float)a;
+    if (rva == kRvaEspTextCol) {
+        volatile float *df = (volatile float *)(b + kRvaEspDistCol);
+        df[0] = (float)r; df[1] = (float)g; df[2] = (float)bl; df[3] = (float)a;
+    }
+}
+static inline void iris_apply_streamproof(BOOL on) {
+    flu_set_u8(kRvaSetStreamproof, on ? 1 : 0);
+    uintptr_t b = flu_base();
+    if (!b) return;
+    id mtk = g_fluMtkView;
+    if (!mtk) {
+        mtk = *(__unsafe_unretained id *)(b + kRvaFluMtkView);
+    }
+    if (mtk) {
+        ((void (*)(id, BOOL))(b + kRvaFnApplyStreamproof))(mtk, on);
+    }
 }
 
 static UIColor *iris_accent(void) {
@@ -220,6 +240,8 @@ static void load_flu_settings(void) {
     NSData *blob = [[NSUserDefaults standardUserDefaults] dataForKey:kSavedCfgPref];
     if (b && blob.length == 0x4dc) {
         memcpy((void *)(b + kRvaCfgBase), blob.bytes, 0x4dc);
+        flu_set_f32(kRvaEspDistSize, flu_get_f32(kRvaEspTextSize));
+        iris_apply_streamproof(flu_get_u8(kRvaSetStreamproof) != 0);
     }
     NSNumber *langNum = [[NSUserDefaults standardUserDefaults] objectForKey:kSavedLangPref];
     if (langNum) g_uiLang = [langNum integerValue];
@@ -526,6 +548,17 @@ static void ensure_gate(NSString *autoVerifyKey);
     [self.countdownTimer invalidate];
     __weak typeof(self) ws = self;
     self.countdownTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+        if (g_expiresAt > 0 && time(NULL) >= g_expiresAt) {
+            g_verified = NO;
+            flu_set_u8(kRvaAimMaster, 0);
+            flu_set_u8(kRvaEspMaster, 0);
+            if (g_fluMtkView && [g_fluMtkView respondsToSelector:@selector(setPaused:)]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(g_fluMtkView, @selector(setPaused:), YES);
+            }
+            hide_floating_ui();
+            ensure_gate(@"");
+            return;
+        }
         if (!ws || ws.hidden) return;
         ws.sbFootTimeLbl.text = format_remaining(YES);
         if (ws.settingsTimeLbl) {
@@ -759,7 +792,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     valLbl.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
     valLbl.layer.cornerRadius = 5;
     valLbl.clipsToBounds = YES;
-    float cur = getter();
+    float cur = fmax(mn, fmin(mx, getter()));
     valLbl.text = [NSString stringWithFormat:fmt, cur * mult];
     [row addSubview:valLbl];
 
@@ -767,7 +800,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     sl.translatesAutoresizingMaskIntoConstraints = NO;
     sl.minimumValue = mn;
     sl.maximumValue = mx;
-    sl.value = fmax(mn, fmin(mx, cur));
+    sl.value = cur;
     UIColor *acc = iris_accent();
     sl.minimumTrackTintColor = acc;
     sl.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.13];
@@ -819,14 +852,19 @@ static void ensure_gate(NSString *autoVerifyKey);
     CGFloat r=0, g=0, b=0, a=1;
     [col getRed:&r green:&g blue:&b alpha:&a];
     UILabel *hex = [[UILabel alloc] initWithFrame:CGRectMake(29, 0, 58, 24)];
-    hex.text = [NSString stringWithFormat:@"#%02X%02X%02X", (int)(r*255), (int)(g*255), (int)(b*255)];
+    hex.text = [NSString stringWithFormat:@"#%02X%02X%02X", (int)lround(r*255.0), (int)lround(g*255.0), (int)lround(b*255.0)];
     hex.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
     hex.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightMedium];
     [btn addSubview:hex];
 
     __weak typeof(self) ws = self;
     [btn addAction:[UIAction actionWithHandler:^(__kindof UIAction *act) {
-        [ws openColorPickerWithTitle:title rva:rva isAccent:isAccent];
+        [ws openColorPickerWithTitle:title rva:rva isAccent:isAccent onUpdate:^(UIColor *nc) {
+            sw.backgroundColor = nc;
+            CGFloat nr=0, ng=0, nb=0, na=1;
+            [nc getRed:&nr green:&ng blue:&nb alpha:&na];
+            hex.text = [NSString stringWithFormat:@"#%02X%02X%02X", (int)lround(nr*255.0), (int)lround(ng*255.0), (int)lround(nb*255.0)];
+        }];
     }] forControlEvents:UIControlEventTouchUpInside];
     [row addSubview:btn];
 
@@ -1023,7 +1061,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     self.pickerOverlay = nil;
 }
 
-- (void)openColorPickerWithTitle:(NSString *)title rva:(uintptr_t)rva isAccent:(BOOL)isAccent {
+- (void)openColorPickerWithTitle:(NSString *)title rva:(uintptr_t)rva isAccent:(BOOL)isAccent onUpdate:(void (^)(UIColor *))onUpdate {
     [self closePicker];
     UIView *overlay = [[UIView alloc] initWithFrame:self.win.bounds];
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
@@ -1073,25 +1111,22 @@ static void ensure_gate(NSString *autoVerifyKey);
     __weak typeof(self) ws = self;
 
     void (^refreshFn)(BOOL) = ^(BOOL writeMem) {
+        UIColor *curCol = [UIColor colorWithRed:cr green:cg blue:cb alpha:ca];
         if (writeMem) {
             flu_set_col(rva, cr, cg, cb, ca);
-            if (isAccent) {
-                [ws selectTab:ws.activeTab];
-            } else {
-                [ws rebuildTabRows];
-            }
+            if (onUpdate) onUpdate(curCol);
         }
-        prev.backgroundColor = [UIColor colorWithRed:cr green:cg blue:cb alpha:ca];
+        prev.backgroundColor = curCol;
         prev.textColor = iris_contrast_fg(cr, cg, cb, ca);
-        prev.text = [NSString stringWithFormat:@"#%02X%02X%02X • Alpha %d%%",
-                     (int)(cr * 255), (int)(cg * 255), (int)(cb * 255), (int)(ca * 100)];
+        int ir = (int)lround(cr * 255.0), ig = (int)lround(cg * 255.0), ib = (int)lround(cb * 255.0), ia = (int)lround(ca * 100.0);
+        prev.text = [NSString stringWithFormat:@"#%02X%02X%02X • Alpha %d%%", ir, ig, ib, ia];
         if (sliders.count == 4) {
             sliders[0].value = cr * 255.0; sliders[1].value = cg * 255.0;
             sliders[2].value = cb * 255.0; sliders[3].value = ca * 100.0;
-            nums[0].text = [NSString stringWithFormat:@"%d", (int)(cr * 255)];
-            nums[1].text = [NSString stringWithFormat:@"%d", (int)(cg * 255)];
-            nums[2].text = [NSString stringWithFormat:@"%d", (int)(cb * 255)];
-            nums[3].text = [NSString stringWithFormat:@"%d%%", (int)(ca * 100)];
+            nums[0].text = [NSString stringWithFormat:@"%d", ir];
+            nums[1].text = [NSString stringWithFormat:@"%d", ig];
+            nums[2].text = [NSString stringWithFormat:@"%d", ib];
+            nums[3].text = [NSString stringWithFormat:@"%d%%", ia];
         }
     };
 
@@ -1156,9 +1191,18 @@ static void ensure_gate(NSString *autoVerifyKey);
     doneBtn.backgroundColor = acc;
     doneBtn.layer.cornerRadius = 9;
     [doneBtn setTitle:tr(@"Done", @"Xong") forState:UIControlStateNormal];
-    [doneBtn setTitleColor:iris_contrast_fg(0.04, 0.52, 1.0, 1.0) forState:UIControlStateNormal];
+    CGFloat ar = 0, ag = 0, ab = 0, aa = 1;
+    [acc getRed:&ar green:&ag blue:&ab alpha:&aa];
+    [doneBtn setTitleColor:iris_contrast_fg(ar, ag, ab, 1.0) forState:UIControlStateNormal];
     doneBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    [doneBtn addTarget:self action:@selector(closePicker) forControlEvents:UIControlEventTouchUpInside];
+    [doneBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+        [ws closePicker];
+        if (isAccent) {
+            CGPoint savedOff = ws.scrollView.contentOffset;
+            [ws selectTab:ws.activeTab];
+            [ws.scrollView setContentOffset:savedOff animated:NO];
+        }
+    }] forControlEvents:UIControlEventTouchUpInside];
     [modal addSubview:doneBtn];
 
     refreshFn(NO);
@@ -1292,7 +1336,7 @@ static void ensure_gate(NSString *autoVerifyKey);
         [self addColorRow:tr(@"Text color", @"Màu chữ") rva:kRvaEspTextCol isAccent:NO];
         [self addSliderRow:tr(@"Text size", @"Cỡ chữ") min:8 max:32 fmt:@"%.0fpx" mult:1.0f
                        get:^float { return flu_get_f32(kRvaEspTextSize); }
-                       set:^(float v) { flu_set_f32(kRvaEspTextSize, v); }];
+                       set:^(float v) { flu_set_f32(kRvaEspTextSize, v); flu_set_f32(kRvaEspDistSize, v); }];
 
     } else if (self.activeTab == 2) {
         UIView *warn = [[UIView alloc] init];
@@ -1379,15 +1423,14 @@ static void ensure_gate(NSString *autoVerifyKey);
         [self addColorRow:tr(@"Accent color", @"Màu chủ đạo") rva:kRvaSetAccentCol isAccent:YES];
         [self addToggleRow:tr(@"Streamproof", @"Ẩn khi quay/livestream")
                        get:^BOOL { return flu_get_u8(kRvaSetStreamproof) != 0; }
-                       set:^(BOOL v) { flu_set_u8(kRvaSetStreamproof, v ? 1 : 0); }];
+                       set:^(BOOL v) { iris_apply_streamproof(v); }];
 
         [self addDropdownRow:tr(@"Language", @"Ngôn ngữ")
                      options:@[@"English", @"Tiếng Việt", @"Русский", @"Español", @"Português", @"中文", @"ไทย"]
                          get:^NSInteger { return g_uiLang; }
                          set:^(NSInteger i) {
                              g_uiLang = i;
-                             if (i == 0) flu_set_i32(kRvaSetLanguage, 0);
-                             else if (i >= 2) flu_set_i32(kRvaSetLanguage, (int32_t)(i - 1));
+                             flu_set_i32(kRvaSetLanguage, (i >= 2) ? (int32_t)(i - 1) : 0);
                              [[NSUserDefaults standardUserDefaults] setInteger:i forKey:kSavedLangPref];
                              [ws refreshSidebarLang];
                              [ws selectTab:3];
@@ -1526,6 +1569,9 @@ static void ensure_gate(NSString *autoVerifyKey) {
             ensure_gate(autoVerifyKey);
         });
         return;
+    }
+    if (g_gateVC && !g_gateVC.presentingViewController) {
+        g_gateVC = nil;
     }
     if (!g_gateVC) {
         IrisGateVC *gate = [[IrisGateVC alloc] init];
