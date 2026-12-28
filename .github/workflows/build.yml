@@ -47,7 +47,7 @@ jobs:
             -framework QuartzCore \
             -Wl,-install_name,@rpath/iriskeygate.dylib \
             -o iriskeygate.dylib \
-            iriskeygate.m
+            iriskeygate.m iris_standalone.m
           codesign -f -s - iriskeygate.dylib
 
       - name: Upload dylib artifact

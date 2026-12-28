@@ -7,6 +7,7 @@
 #import <string.h>
 #import <time.h>
 #import "iris_mascot_data.h"
+#import "iris_standalone.h"
 
 static NSString *const kVerifyBase    = @"https://iris-key.huynhphutoan1982.workers.dev/verify";
 static NSString *const kSavedKeyPref  = @"iris_saved_key_v1";
@@ -73,17 +74,22 @@ static IrisGateVC *g_gateVC = nil;
 static IrisBubbleView *g_bubble = nil;
 static IrisMenuOverlay *g_menu = nil;
 
-static uintptr_t flu_base(void) {
-    if (g_fluBase) return g_fluBase;
+static BOOL flu_is_loaded(void) {
+    if (g_fluBase) return YES;
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; i++) {
         const char *name = _dyld_get_image_name(i);
         if (name && strstr(name, "libFluorite.dylib")) {
             g_fluBase = (uintptr_t)_dyld_get_image_header(i);
-            return g_fluBase;
+            return YES;
         }
     }
-    return 0;
+    return NO;
+}
+
+static uintptr_t flu_base(void) {
+    if (flu_is_loaded()) return g_fluBase;
+    return iris_standalone_fake_base();
 }
 
 static inline uint8_t flu_get_u8(uintptr_t rva) {
@@ -132,6 +138,10 @@ static inline void flu_set_col(uintptr_t rva, CGFloat r, CGFloat g, CGFloat bl, 
 }
 static inline void iris_apply_streamproof(BOOL on) {
     flu_set_u8(kRvaSetStreamproof, on ? 1 : 0);
+    if (!flu_is_loaded()) {
+        iris_standalone_set_streamproof(on);
+        return;
+    }
     uintptr_t b = flu_base();
     if (!b) return;
     id mtk = g_fluMtkView;
@@ -1514,6 +1524,7 @@ static void ensure_gate(NSString *autoVerifyKey);
 #pragma mark - UI Lifecycle & Metal Hook
 
 static void hide_floating_ui(void) {
+    iris_standalone_set_verified(NO);
     if (g_menu) {
         [g_menu.countdownTimer invalidate];
         g_menu.countdownTimer = nil;
@@ -1527,6 +1538,7 @@ static void hide_floating_ui(void) {
 }
 
 static void show_floating_ui(void) {
+    iris_standalone_start(g_verified, flu_is_loaded());
     if (g_fluMtkView && [g_fluMtkView respondsToSelector:@selector(setPaused:)]) {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(g_fluMtkView, @selector(setPaused:), NO);
     }
@@ -1691,6 +1703,7 @@ static void install_menu_hook(void) {
 __attribute__((constructor))
 static void iris_gate_ctor(void) {
     install_menu_hook();
+    iris_standalone_start(NO, flu_is_loaded());
     NSNumber *langNum = [[NSUserDefaults standardUserDefaults] objectForKey:kSavedLangPref];
     if (langNum) g_uiLang = [langNum integerValue];
 
