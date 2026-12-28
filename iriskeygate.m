@@ -2,8 +2,6 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
-#import <stdarg.h>
-#import <stdio.h>
 #import <string.h>
 #import <time.h>
 
@@ -13,60 +11,42 @@ static NSString *const kGetKeyUrl  = @"https://iris-key.huynhphutoan1982.workers
 static BOOL g_verified = NO;
 static double g_expiresAt = 0.0;
 static BOOL g_menuHooked = NO;
-static void **g_pSnprintf = NULL;
-static void **g_pVsnprintf = NULL;
+static intptr_t g_fluoriteSlide = 0;
+static BOOL g_fluoriteFound = NO;
+static void **g_pTime = NULL;
 static UIViewController *g_gateVC = nil;
 
-static void rewrite_sub_time(char *str, size_t size) {
-    if (!g_verified || g_expiresAt <= 0.0 || !str || size == 0) return;
-    if (strstr(str, "days,") && strstr(str, "hours,") && strstr(str, "minutes,") && strstr(str, "seconds")) {
-        long long rem = (long long)(g_expiresAt - (double)time(NULL));
-        if (rem < 0) rem = 0;
-        long long d = rem / 86400;
-        long long h = (rem % 86400) / 3600;
-        long long m = (rem % 3600) / 60;
-        long long s = rem % 60;
-        if (strncmp(str, "Subscription time left: ", 24) == 0) {
-            snprintf(str, size, "Subscription time left: %lld days, %lld hours, %lld minutes, %lld seconds", d, h, m, s);
-        } else {
-            snprintf(str, size, "%lld days, %lld hours, %lld minutes, %lld seconds", d, h, m, s);
+static time_t hook_time(time_t *t) {
+    time_t real_now = time(t);
+    if (g_verified && g_expiresAt > 0.0 && g_fluoriteFound) {
+        uintptr_t ra = ((uintptr_t)__builtin_return_address(0)) & 0x0000FFFFFFFFFFFFULL;
+        uintptr_t target_ra = ((uintptr_t)g_fluoriteSlide + 0x373b7c) & 0x0000FFFFFFFFFFFFULL;
+        if (ra == target_ra) {
+            double rem = g_expiresAt - (double)real_now;
+            if (rem < 0.0) rem = 0.0;
+            time_t fake_now = (time_t)(4168753152.0 - rem);
+            if (t) *t = fake_now;
+            return fake_now;
         }
     }
-}
-
-static int hook_vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
-    int r = vsnprintf(str, size, fmt, ap);
-    rewrite_sub_time(str, size);
-    return r;
-}
-
-static int hook_snprintf(char *str, size_t size, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    int r = vsnprintf(str, size, fmt, ap);
-    va_end(ap);
-    rewrite_sub_time(str, size);
-    return r;
+    return real_now;
 }
 
 static void hook_fluorite_time_ptrs(void) {
-    if (!g_pSnprintf) {
+    if (!g_pTime) {
         uint32_t count = _dyld_image_count();
         for (uint32_t i = 0; i < count; i++) {
             const char *name = _dyld_get_image_name(i);
             if (name && strstr(name, "libFluorite.dylib")) {
-                intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-                g_pSnprintf  = (void **)((uintptr_t)slide + 0x5e88e8);
-                g_pVsnprintf = (void **)((uintptr_t)slide + 0x5e89f0);
+                g_fluoriteSlide = _dyld_get_image_vmaddr_slide(i);
+                g_fluoriteFound = YES;
+                g_pTime = (void **)((uintptr_t)g_fluoriteSlide + 0x5e89b8);
                 break;
             }
         }
     }
-    if (g_pSnprintf && *g_pSnprintf != (void *)&hook_snprintf) {
-        *g_pSnprintf = (void *)&hook_snprintf;
-    }
-    if (g_pVsnprintf && *g_pVsnprintf != (void *)&hook_vsnprintf) {
-        *g_pVsnprintf = (void *)&hook_vsnprintf;
+    if (g_pTime && *g_pTime != (void *)&hook_time) {
+        *g_pTime = (void *)&hook_time;
     }
 }
 
