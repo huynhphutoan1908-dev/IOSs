@@ -374,7 +374,7 @@ static void rebind_symbols_in_image(const struct mach_header *mh, intptr_t slide
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
             BOOL isData = (strcmp(seg->segname, SEG_DATA) == 0);
-            BOOL isDataConst = (strcmp(seg->segname, SEG_DATA_CONST) == 0);
+            BOOL isDataConst = (strcmp(seg->segname, "__DATA_CONST") == 0);
             if (isData || isDataConst) {
                 const struct section_64 *secs = (const struct section_64 *)(seg + 1);
                 for (uint32_t j = 0; j < seg->nsects; j++) {
