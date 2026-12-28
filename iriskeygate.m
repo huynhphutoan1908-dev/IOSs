@@ -69,14 +69,6 @@ static NSInteger g_uiLang = 0; // 0=EN, 1=VI, 2=RU, 3=ES, 4=PT, 5=ZH, 6=TH
 
 static uintptr_t flu_base(void) {
     if (g_fluBase) return g_fluBase;
-    Class cls = NSClassFromString(@"_V8h5zVc");
-    if (cls) {
-        Dl_info info;
-        if (dladdr((__bridge const void *)cls, &info) && info.dli_fbase) {
-            g_fluBase = (uintptr_t)info.dli_fbase;
-            return g_fluBase;
-        }
-    }
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; i++) {
         const char *name = _dyld_get_image_name(i);
@@ -464,9 +456,10 @@ static void ensure_gate(NSString *autoVerifyKey);
         [grad addAnimation:spin forKey:@"neonSpin"];
 
         self.layer.shadowColor = [UIColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:1.0].CGColor;
-        self.layer.shadowRadius = 8.0;
-        self.layer.shadowOpacity = 0.75;
+        self.layer.shadowRadius = 4.0;
+        self.layer.shadowOpacity = 0.65;
         self.layer.shadowOffset = CGSizeZero;
+        self.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:self.bounds].CGPath;
 
         UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectInset(self.bounds, 3, 3)];
         iv.layer.cornerRadius = (self.bounds.size.width - 6) * 0.5;
@@ -1615,6 +1608,16 @@ static void install_menu_hook(void) {
     }
 }
 
+static void schedule_hook_retries(void) {
+    double delays[] = {0.3, 1.0, 2.5, 5.0};
+    for (int i = 0; i < 4; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            install_menu_hook();
+            flu_set_u8(kRvaMenuOpen, 0);
+        });
+    }
+}
+
 __attribute__((constructor))
 static void iris_gate_ctor(void) {
     NSNumber *langNum = [[NSUserDefaults standardUserDefaults] objectForKey:kSavedLangPref];
@@ -1625,6 +1628,7 @@ static void iris_gate_ctor(void) {
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
         install_menu_hook();
+        schedule_hook_retries();
         if (g_verified) {
             show_floating_ui();
             return;
