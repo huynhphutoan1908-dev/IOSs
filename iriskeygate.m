@@ -2,9 +2,9 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <string.h>
+#import <time.h>
 #import "iris_mascot_data.h"
 
 static NSString *const kVerifyBase    = @"https://iris-key.huynhphutoan1982.workers.dev/verify";
@@ -56,16 +56,16 @@ static const uintptr_t kRvaSetLanguage     = 0x5f1a6c; // int32_t
 static const uintptr_t kRvaSetAccentCol    = 0x5f1aa4; // float[4]
 
 static BOOL g_verified = NO;
-static double g_expiresAt = 0.0;
+static time_t g_expiresAt = 0;
 static NSString *g_activeKey = @"";
 static BOOL g_menuHooked = NO;
 static uintptr_t g_fluBase = 0;
+static NSInteger g_uiLang = 0; // 0=EN, 1=VI, 2=RU, 3=ES, 4=PT, 5=ZH, 6=TH
 
 @class IrisGateVC, IrisBubbleView, IrisMenuOverlay;
 static IrisGateVC *g_gateVC = nil;
 static IrisBubbleView *g_bubble = nil;
 static IrisMenuOverlay *g_menu = nil;
-static NSInteger g_uiLang = 0; // 0=EN, 1=VI, 2=RU, 3=ES, 4=PT, 5=ZH, 6=TH
 
 static uintptr_t flu_base(void) {
     if (g_fluBase) return g_fluBase;
@@ -136,11 +136,11 @@ static UIColor *iris_accent(void) {
 }
 
 static UIColor *iris_contrast_fg(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
-    CGFloat br = r * a + 0.043 * (1.0 - a);
-    CGFloat bg = g * a + 0.059 * (1.0 - a);
-    CGFloat bb = b * a + 0.090 * (1.0 - a);
+    CGFloat br = r * a + 0.14 * (1.0 - a);
+    CGFloat bg = g * a + 0.15 * (1.0 - a);
+    CGFloat bb = b * a + 0.17 * (1.0 - a);
     CGFloat lum = 0.299 * br + 0.587 * bg + 0.114 * bb;
-    return (lum > 0.56) ? [UIColor colorWithRed:0.035 green:0.051 blue:0.086 alpha:1.0] : [UIColor whiteColor];
+    return (lum > 0.56) ? [UIColor colorWithRed:0.04 green:0.05 blue:0.09 alpha:1.0] : [UIColor whiteColor];
 }
 
 static NSString *iris_hwid(void) {
@@ -171,23 +171,18 @@ static UIWindow *active_window(void) {
             }
         }
     }
-    return [UIApplication sharedApplication].keyWindow;
+    return nil;
 }
 
 static NSString *format_remaining(BOOL shortForm) {
-    if (g_expiresAt <= 0) return shortForm ? @"Active" : @"Active";
-    NSTimeInterval rem = g_expiresAt - [[NSDate date] timeIntervalSince1970];
+    if (g_expiresAt <= 0) return @"Active";
+    long rem = (long)(g_expiresAt - time(NULL));
     if (rem <= 0) return @"Expired";
-    long sec = (long)rem;
-    long d = sec / 86400; sec %= 86400;
-    long h = sec / 3600;  sec %= 3600;
-    long m = sec / 60;    long s = sec % 60;
-    if (shortForm) {
-        return [NSString stringWithFormat:@"%ldd %ldh %ldm", d, h, m];
-    }
-    if (g_uiLang == 1) {
-        return [NSString stringWithFormat:@"%ld ngày, %ld giờ, %ld phút, %ld giây", d, h, m, s];
-    }
+    long d = rem / 86400; rem %= 86400;
+    long h = rem / 3600;  rem %= 3600;
+    long m = rem / 60;    long s = rem % 60;
+    if (shortForm) return [NSString stringWithFormat:@"%ldd %ldh %ldm", d, h, m];
+    if (g_uiLang == 1) return [NSString stringWithFormat:@"%ld ngày, %ld giờ, %ld phút, %ld giây", d, h, m, s];
     return [NSString stringWithFormat:@"%ld days, %ld hours, %ld minutes, %ld seconds", d, h, m, s];
 }
 
@@ -212,7 +207,6 @@ static UIImage *make_thumb_image(UIColor *accent) {
 static void save_flu_settings(void) {
     uintptr_t b = flu_base();
     if (!b) return;
-    // Save 0x5f15d8..0x5f1ab4 (0x4dc bytes)
     NSData *blob = [NSData dataWithBytes:(const void *)(b + kRvaCfgBase) length:0x4dc];
     [[NSUserDefaults standardUserDefaults] setObject:blob forKey:kSavedCfgPref];
     [[NSUserDefaults standardUserDefaults] setInteger:g_uiLang forKey:kSavedLangPref];
@@ -229,12 +223,11 @@ static void load_flu_settings(void) {
     if (langNum) g_uiLang = [langNum integerValue];
 }
 
-// Forward declarations
 static void show_floating_ui(void);
 static void hide_floating_ui(void);
 static void ensure_gate(NSString *autoVerifyKey);
 
-#pragma mark - IrisGateVC
+#pragma mark - IrisGateVC (Lightweight Dark Charcoal, Zero Blur Stall)
 
 @interface IrisGateVC : UIViewController
 @property (nonatomic, strong) UITextField *keyField;
@@ -246,32 +239,29 @@ static void ensure_gate(NSString *autoVerifyKey);
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.01 green:0.02 blue:0.04 alpha:0.86];
+    self.view.backgroundColor = [UIColor colorWithRed:0.02 green:0.02 blue:0.03 alpha:0.84];
 
-    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+    UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor colorWithRed:0.141 green:0.153 blue:0.173 alpha:0.96]; // #24272C
     card.layer.cornerRadius = 18;
     card.layer.borderWidth = 1.0;
     card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
-    card.clipsToBounds = YES;
     [self.view addSubview:card];
-
-    UIView *cv = card.contentView;
-    cv.backgroundColor = [UIColor colorWithRed:0.14 green:0.15 blue:0.17 alpha:0.55];
 
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.text = @"IRIS MENU";
     title.textColor = [UIColor whiteColor];
     title.font = [UIFont boldSystemFontOfSize:16];
-    [cv addSubview:title];
+    [card addSubview:title];
 
     UILabel *sub = [[UILabel alloc] init];
     sub.translatesAutoresizingMaskIntoConstraints = NO;
     sub.text = @"Free Fire 1.35.1";
     sub.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
     sub.font = [UIFont systemFontOfSize:11.5];
-    [cv addSubview:sub];
+    [card addSubview:sub];
 
     UILabel *pill = [[UILabel alloc] init];
     pill.translatesAutoresizingMaskIntoConstraints = NO;
@@ -281,7 +271,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     pill.font = [UIFont boldSystemFontOfSize:10];
     pill.layer.cornerRadius = 9;
     pill.clipsToBounds = YES;
-    [cv addSubview:pill];
+    [card addSubview:pill];
 
     self.keyField = [[UITextField alloc] init];
     self.keyField.translatesAutoresizingMaskIntoConstraints = NO;
@@ -298,7 +288,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     if (clip && [[clip uppercaseString] hasPrefix:@"IRIS"]) {
         self.keyField.text = normalize_key(clip);
     }
-    [cv addSubview:self.keyField];
+    [card addSubview:self.keyField];
 
     self.activateBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     self.activateBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -308,7 +298,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     self.activateBtn.backgroundColor = iris_accent();
     self.activateBtn.layer.cornerRadius = 10;
     [self.activateBtn addTarget:self action:@selector(onActivate) forControlEvents:UIControlEventTouchUpInside];
-    [cv addSubview:self.activateBtn];
+    [card addSubview:self.activateBtn];
 
     self.statusLabel = [[UILabel alloc] init];
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -317,36 +307,36 @@ static void ensure_gate(NSString *autoVerifyKey);
     self.statusLabel.font = [UIFont systemFontOfSize:11.5];
     self.statusLabel.numberOfLines = 0;
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
-    [cv addSubview:self.statusLabel];
+    [card addSubview:self.statusLabel];
 
     [NSLayoutConstraint activateConstraints:@[
         [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
         [card.widthAnchor constraintEqualToConstant:340],
 
-        [title.topAnchor constraintEqualToAnchor:cv.topAnchor constant:18],
-        [title.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:18],
+        [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:18],
+        [title.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
         [sub.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
         [sub.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
 
         [pill.centerYAnchor constraintEqualToAnchor:title.bottomAnchor],
-        [pill.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-18],
+        [pill.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
         [pill.heightAnchor constraintEqualToConstant:20],
 
         [self.keyField.topAnchor constraintEqualToAnchor:sub.bottomAnchor constant:14],
-        [self.keyField.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:18],
-        [self.keyField.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-18],
+        [self.keyField.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [self.keyField.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
         [self.keyField.heightAnchor constraintEqualToConstant:42],
 
         [self.activateBtn.topAnchor constraintEqualToAnchor:self.keyField.bottomAnchor constant:12],
-        [self.activateBtn.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:18],
-        [self.activateBtn.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-18],
+        [self.activateBtn.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [self.activateBtn.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
         [self.activateBtn.heightAnchor constraintEqualToConstant:40],
 
         [self.statusLabel.topAnchor constraintEqualToAnchor:self.activateBtn.bottomAnchor constant:8],
-        [self.statusLabel.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:18],
-        [self.statusLabel.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-18],
-        [self.statusLabel.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-14],
+        [self.statusLabel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
+        [self.statusLabel.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
     ]];
 }
 
@@ -379,18 +369,18 @@ static void ensure_gate(NSString *autoVerifyKey);
                 NSNumber *expNum = json[@"expiresAt"];
                 NSNumber *remNum = json[@"remainingSec"];
                 if ([expNum isKindOfClass:[NSNumber class]] && [expNum doubleValue] > 0) {
-                    g_expiresAt = [expNum doubleValue];
+                    g_expiresAt = (time_t)[expNum doubleValue];
                 } else if ([remNum isKindOfClass:[NSNumber class]] && [remNum doubleValue] > 0) {
-                    g_expiresAt = [[NSDate date] timeIntervalSince1970] + [remNum doubleValue];
+                    g_expiresAt = time(NULL) + (time_t)[remNum doubleValue];
                 } else {
-                    g_expiresAt = [[NSDate date] timeIntervalSince1970] + 86400.0 * 3650.0;
+                    g_expiresAt = time(NULL) + 86400 * 3650;
                 }
                 g_verified = YES;
                 g_activeKey = key;
                 [[NSUserDefaults standardUserDefaults] setObject:key forKey:kSavedKeyPref];
                 [[NSUserDefaults standardUserDefaults] synchronize];
                 load_flu_settings();
-                [self dismissViewControllerAnimated:YES completion:^{
+                [self dismissViewControllerAnimated:NO completion:^{
                     g_gateVC = nil;
                     show_floating_ui();
                 }];
@@ -413,10 +403,9 @@ static void ensure_gate(NSString *autoVerifyKey);
 
 @end
 
-#pragma mark - IrisBubbleView (Neon Ring + Mascot)
+#pragma mark - IrisBubbleView (Neon Ring + Mascot, Zero Offscreen Shadow Blur)
 
 @interface IrisBubbleView : UIView
-@property (nonatomic, strong) CAGradientLayer *neonLayer;
 @property (nonatomic, copy) void (^onTap)(void);
 @end
 
@@ -427,7 +416,6 @@ static void ensure_gate(NSString *autoVerifyKey);
     if (self) {
         self.backgroundColor = [UIColor clearColor];
 
-        // Rotating conic neon gradient ring
         CAGradientLayer *grad = [CAGradientLayer layer];
         grad.frame = self.bounds;
         grad.type = kCAGradientLayerConic;
@@ -445,21 +433,14 @@ static void ensure_gate(NSString *autoVerifyKey);
         mask.path = [UIBezierPath bezierPathWithOvalInRect:self.bounds].CGPath;
         grad.mask = mask;
         [self.layer addSublayer:grad];
-        self.neonLayer = grad;
 
         CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
         spin.fromValue = @(0);
         spin.toValue = @(M_PI * 2.0);
-        spin.duration = 2.2;
+        spin.duration = 2.4;
         spin.repeatCount = HUGE_VALF;
         spin.removedOnCompletion = NO;
         [grad addAnimation:spin forKey:@"neonSpin"];
-
-        self.layer.shadowColor = [UIColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:1.0].CGColor;
-        self.layer.shadowRadius = 4.0;
-        self.layer.shadowOpacity = 0.65;
-        self.layer.shadowOffset = CGSizeZero;
-        self.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:self.bounds].CGPath;
 
         UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectInset(self.bounds, 3, 3)];
         iv.layer.cornerRadius = (self.bounds.size.width - 6) * 0.5;
@@ -496,17 +477,17 @@ static void ensure_gate(NSString *autoVerifyKey);
 
 @end
 
-#pragma mark - IrisMenuOverlay (524x344 Frosted Glass Menu)
+#pragma mark - IrisMenuOverlay (524x344 Charcoal #24272C, Zero Blur Lag)
 
 @interface IrisMenuOverlay : UIView
-@property (nonatomic, strong) UIVisualEffectView *win;
+@property (nonatomic, strong) UIView *win;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *navButtons;
 @property (nonatomic, strong) UILabel *topTitleLbl;
 @property (nonatomic, strong) UILabel *topSubLbl;
 @property (nonatomic, strong) UILabel *sbFootTimeLbl;
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIStackView *contentStack;
-@property (nonatomic, assign) NSInteger activeTab; // 0=Aim, 1=Vis, 2=Misc, 3=Set
+@property (nonatomic, assign) NSInteger activeTab;
 @property (nonatomic, strong) NSTimer *countdownTimer;
 @property (nonatomic, strong) UILabel *settingsTimeLbl;
 @property (nonatomic, strong) UIView *dropdownOverlay;
@@ -557,9 +538,9 @@ static void ensure_gate(NSString *autoVerifyKey);
 - (void)buildShell {
     CGFloat w = fmin(524.0, self.bounds.size.width - 20.0);
     CGFloat h = fmin(344.0, self.bounds.size.height - 20.0);
-    UIVisualEffectView *win = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
-    win.frame = CGRectMake((self.bounds.size.width - w) * 0.5, (self.bounds.size.height - h) * 0.5, w, h);
+    UIView *win = [[UIView alloc] initWithFrame:CGRectMake((self.bounds.size.width - w) * 0.5, (self.bounds.size.height - h) * 0.5, w, h)];
     win.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    win.backgroundColor = [UIColor colorWithRed:0.141 green:0.153 blue:0.173 alpha:0.96]; // #24272C
     win.layer.cornerRadius = 18;
     win.layer.borderWidth = 1.0;
     win.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.13].CGColor;
@@ -567,14 +548,10 @@ static void ensure_gate(NSString *autoVerifyKey);
     [self addSubview:win];
     self.win = win;
 
-    UIView *root = win.contentView;
-    root.backgroundColor = [UIColor colorWithRed:0.14 green:0.15 blue:0.17 alpha:0.55];
-
-    // Left Sidebar (116pt)
     CGFloat sbW = 116.0;
     UIView *sidebar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, sbW, h)];
-    sidebar.backgroundColor = [UIColor colorWithRed:0.094 green:0.102 blue:0.118 alpha:0.72];
-    [root addSubview:sidebar];
+    sidebar.backgroundColor = [UIColor colorWithRed:0.094 green:0.102 blue:0.118 alpha:0.90];
+    [win addSubview:sidebar];
 
     UIView *sbLine = [[UIView alloc] initWithFrame:CGRectMake(sbW - 1, 0, 1, h)];
     sbLine.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
@@ -621,7 +598,6 @@ static void ensure_gate(NSString *autoVerifyKey);
     self.sbFootTimeLbl.font = [UIFont systemFontOfSize:10];
     [sidebar addSubview:self.sbFootTimeLbl];
 
-    // Right Pane
     CGFloat rx = sbW + 10.0;
     CGFloat rw = w - sbW - 20.0;
 
@@ -630,7 +606,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     topbar.layer.cornerRadius = 10;
     topbar.layer.borderWidth = 1.0;
     topbar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
-    [root addSubview:topbar];
+    [win addSubview:topbar];
 
     self.topTitleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, 82, 34)];
     self.topTitleLbl.font = [UIFont boldSystemFontOfSize:12];
@@ -654,10 +630,9 @@ static void ensure_gate(NSString *autoVerifyKey);
     [minBtn addTarget:self action:@selector(onMinimize) forControlEvents:UIControlEventTouchUpInside];
     [topbar addSubview:minBtn];
 
-    // ScrollView
     self.scrollView = [[UIScrollView alloc] initWithFrame:CGRectMake(rx, 48, rw, h - 56)];
     self.scrollView.showsVerticalScrollIndicator = YES;
-    [root addSubview:self.scrollView];
+    [win addSubview:self.scrollView];
 
     self.contentStack = [[UIStackView alloc] init];
     self.contentStack.axis = UILayoutConstraintAxisVertical;
@@ -980,10 +955,10 @@ static void ensure_gate(NSString *autoVerifyKey);
     overlay.backgroundColor = [UIColor clearColor];
     UITapGestureRecognizer *bgTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeDropdown)];
     [overlay addGestureRecognizer:bgTap];
-    [self.win.contentView addSubview:overlay];
+    [self.win addSubview:overlay];
     self.dropdownOverlay = overlay;
 
-    CGRect ar = [anchor convertRect:anchor.bounds toView:self.win.contentView];
+    CGRect ar = [anchor convertRect:anchor.bounds toView:self.win];
     CGFloat mw = fmax(160.0, ar.size.width + 24.0);
     CGFloat itemH = 30.0;
     CGFloat mh = fmin(168.0, opts.count * itemH + 8.0);
@@ -992,18 +967,17 @@ static void ensure_gate(NSString *autoVerifyKey);
                     : CGRectGetMaxY(ar) + 4;
     CGFloat left = fmax(8.0, fmin(self.win.bounds.size.width - mw - 8.0, CGRectGetMaxX(ar) - mw));
 
-    UIVisualEffectView *menu = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
-    menu.frame = CGRectMake(left, top, mw, mh);
+    UIView *menu = [[UIView alloc] initWithFrame:CGRectMake(left, top, mw, mh)];
+    menu.backgroundColor = [UIColor colorWithRed:0.141 green:0.153 blue:0.173 alpha:0.98];
     menu.layer.cornerRadius = 10;
     menu.layer.borderWidth = 1.0;
     menu.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
     menu.clipsToBounds = YES;
-    menu.contentView.backgroundColor = [UIColor colorWithRed:0.14 green:0.15 blue:0.17 alpha:0.88];
     [overlay addSubview:menu];
 
     UIScrollView *sv = [[UIScrollView alloc] initWithFrame:menu.bounds];
     sv.contentSize = CGSizeMake(mw, opts.count * itemH + 8.0);
-    [menu.contentView addSubview:sv];
+    [menu addSubview:sv];
 
     UIColor *acc = iris_accent();
     __weak typeof(self) ws = self;
@@ -1052,26 +1026,24 @@ static void ensure_gate(NSString *autoVerifyKey);
     [self closePicker];
     UIView *overlay = [[UIView alloc] initWithFrame:self.win.bounds];
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
-    [self.win.contentView addSubview:overlay];
+    [self.win addSubview:overlay];
     self.pickerOverlay = overlay;
 
     CGFloat pw = fmin(340.0, overlay.bounds.size.width - 20.0);
     CGFloat ph = fmin(290.0, overlay.bounds.size.height - 16.0);
-    UIVisualEffectView *modal = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
-    modal.frame = CGRectMake((overlay.bounds.size.width - pw) * 0.5, (overlay.bounds.size.height - ph) * 0.5, pw, ph);
+    UIView *modal = [[UIView alloc] initWithFrame:CGRectMake((overlay.bounds.size.width - pw) * 0.5, (overlay.bounds.size.height - ph) * 0.5, pw, ph)];
+    modal.backgroundColor = [UIColor colorWithRed:0.141 green:0.153 blue:0.173 alpha:0.98];
     modal.layer.cornerRadius = 14;
     modal.layer.borderWidth = 1.0;
     modal.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
     modal.clipsToBounds = YES;
-    modal.contentView.backgroundColor = [UIColor colorWithRed:0.14 green:0.15 blue:0.17 alpha:0.92];
     [overlay addSubview:modal];
-    UIView *mv = modal.contentView;
 
     UILabel *hdr = [[UILabel alloc] initWithFrame:CGRectMake(12, 10, pw - 50, 22)];
     hdr.text = title;
     hdr.textColor = [UIColor whiteColor];
     hdr.font = [UIFont boldSystemFontOfSize:13];
-    [mv addSubview:hdr];
+    [modal addSubview:hdr];
 
     UIButton *xBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     xBtn.frame = CGRectMake(pw - 34, 8, 24, 24);
@@ -1081,7 +1053,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     [xBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     xBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [xBtn addTarget:self action:@selector(closePicker) forControlEvents:UIControlEventTouchUpInside];
-    [mv addSubview:xBtn];
+    [modal addSubview:xBtn];
 
     __block CGFloat cr = 0, cg = 0, cb = 0, ca = 1;
     [flu_get_col(rva) getRed:&cr green:&cg blue:&cb alpha:&ca];
@@ -1093,7 +1065,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     prev.clipsToBounds = YES;
     prev.textAlignment = NSTextAlignmentCenter;
     prev.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightBold];
-    [mv addSubview:prev];
+    [modal addSubview:prev];
 
     NSMutableArray<UISlider *> *sliders = [NSMutableArray array];
     NSMutableArray<UILabel *> *nums = [NSMutableArray array];
@@ -1122,7 +1094,6 @@ static void ensure_gate(NSString *autoVerifyKey);
         }
     };
 
-    // 14 presets (2 rows x 7)
     int pr[14][3] = {
         {255,255,255},{239,68,68},{249,115,22},{250,204,21},{132,204,22},{34,197,94},{6,182,212},
         {56,189,248},{10,132,255},{99,102,241},{168,85,247},{236,72,153},{148,163,184},{15,23,42}
@@ -1142,7 +1113,7 @@ static void ensure_gate(NSString *autoVerifyKey);
             cr = nr; cg = ng; cb = nb;
             refreshFn(YES);
         }] forControlEvents:UIControlEventTouchUpInside];
-        [mv addSubview:pbtn];
+        [modal addSubview:pbtn];
     }
 
     NSArray *chNames = @[@"R", @"G", @"B", @"A"];
@@ -1153,7 +1124,7 @@ static void ensure_gate(NSString *autoVerifyKey);
         cl.text = chNames[i];
         cl.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
         cl.font = [UIFont boldSystemFontOfSize:11];
-        [mv addSubview:cl];
+        [modal addSubview:cl];
 
         UISlider *s = [[UISlider alloc] initWithFrame:CGRectMake(30, y, pw - 82, 22)];
         s.minimumValue = (i == 3) ? 10.0 : 0.0;
@@ -1168,14 +1139,14 @@ static void ensure_gate(NSString *autoVerifyKey);
             else ca = s.value / 100.0;
             refreshFn(YES);
         }] forControlEvents:UIControlEventValueChanged];
-        [mv addSubview:s];
+        [modal addSubview:s];
         [sliders addObject:s];
 
         UILabel *nl = [[UILabel alloc] initWithFrame:CGRectMake(pw - 48, y, 36, 22)];
         nl.textColor = [UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0];
         nl.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
         nl.textAlignment = NSTextAlignmentRight;
-        [mv addSubview:nl];
+        [modal addSubview:nl];
         [nums addObject:nl];
     }
 
@@ -1187,7 +1158,7 @@ static void ensure_gate(NSString *autoVerifyKey);
     [doneBtn setTitleColor:iris_contrast_fg(0.04, 0.52, 1.0, 1.0) forState:UIControlStateNormal];
     doneBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     [doneBtn addTarget:self action:@selector(closePicker) forControlEvents:UIControlEventTouchUpInside];
-    [mv addSubview:doneBtn];
+    [modal addSubview:doneBtn];
 
     refreshFn(NO);
 }
@@ -1203,7 +1174,6 @@ static void ensure_gate(NSString *autoVerifyKey);
     __weak typeof(self) ws = self;
 
     if (self.activeTab == 0) {
-        // AIMBOT
         int32_t cfgIdx = flu_get_i32(kRvaAimWeaponIdx);
         if (cfgIdx < 0 || cfgIdx > 9) cfgIdx = 0;
         uintptr_t slot = kRvaAimSlotsBase + (uintptr_t)cfgIdx * kAimSlotStride;
@@ -1276,7 +1246,6 @@ static void ensure_gate(NSString *autoVerifyKey);
                        set:^(float v) { flu_set_f32(slot + 0x38, v); }];
 
     } else if (self.activeTab == 1) {
-        // VISUALS
         [self addToggleRow:tr(@"Enemy ESP", @"Bật ESP Kẻ địch")
                        get:^BOOL { return flu_get_u8(kRvaEspMaster) != 0; }
                        set:^(BOOL v) { flu_set_u8(kRvaEspMaster, v ? 1 : 0); }];
@@ -1325,7 +1294,6 @@ static void ensure_gate(NSString *autoVerifyKey);
                        set:^(float v) { flu_set_f32(kRvaEspTextSize, v); }];
 
     } else if (self.activeTab == 2) {
-        // MISC
         UIView *warn = [[UIView alloc] init];
         warn.backgroundColor = [UIColor colorWithRed:0.96 green:0.62 blue:0.04 alpha:0.12];
         warn.layer.cornerRadius = 9;
@@ -1379,7 +1347,6 @@ static void ensure_gate(NSString *autoVerifyKey);
                        set:^(BOOL v) { flu_set_u8(kRvaMiscBadge, v ? 1 : 0); }];
 
     } else {
-        // SETTINGS
         UIView *info = [self makeRowCard:48];
         UILabel *kLbl = [[UILabel alloc] init];
         kLbl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1425,7 +1392,6 @@ static void ensure_gate(NSString *autoVerifyKey);
                              [ws selectTab:3];
                          }];
 
-        // Silent mode button
         BOOL isSilent = (flu_get_u8(kRvaSetSilentMode) != 0);
         UIButton *silentBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         silentBtn.layer.cornerRadius = 8;
@@ -1440,7 +1406,6 @@ static void ensure_gate(NSString *autoVerifyKey);
         }] forControlEvents:UIControlEventTouchUpInside];
         [self.contentStack addArrangedSubview:silentBtn];
 
-        // Save / Load row
         UIStackView *slRow = [[UIStackView alloc] init];
         slRow.axis = UILayoutConstraintAxisHorizontal;
         slRow.distribution = UIStackViewDistributionFillEqually;
@@ -1574,15 +1539,19 @@ static void ensure_gate(NSString *autoVerifyKey) {
 
 static IMP orig_drawInMTKView = NULL;
 static void hook_drawInMTKView(id self, SEL _cmd, id view) {
-    // Always suppress libFluorite's stock ImGui menu window
+    // Always suppress Flu stock menu and keep its MTKView non-interactive
     flu_set_u8(kRvaMenuOpen, 0);
+    if (view && [view isKindOfClass:[UIView class]]) {
+        UIView *v = (UIView *)view;
+        if (v.userInteractionEnabled) v.userInteractionEnabled = NO;
+    }
 
     if (!g_verified) {
         flu_set_u8(kRvaAimMaster, 0);
         flu_set_u8(kRvaEspMaster, 0);
         return;
     }
-    if (g_expiresAt > 0 && [[NSDate date] timeIntervalSince1970] >= g_expiresAt) {
+    if (g_expiresAt > 0 && time(NULL) >= g_expiresAt) {
         g_verified = NO;
         flu_set_u8(kRvaAimMaster, 0);
         flu_set_u8(kRvaEspMaster, 0);
@@ -1597,6 +1566,11 @@ static void hook_drawInMTKView(id self, SEL _cmd, id view) {
     }
 }
 
+// Block Flu's 3-finger tap menu toggle completely
+static void hook_touchesBegan(id self, SEL _cmd, NSSet *touches, UIEvent *event) {
+    flu_set_u8(kRvaMenuOpen, 0);
+}
+
 static void install_menu_hook(void) {
     if (g_menuHooked) return;
     Class mtkCls = NSClassFromString(@"_V8h5zVc");
@@ -1606,15 +1580,9 @@ static void install_menu_hook(void) {
         orig_drawInMTKView = method_setImplementation(m, (IMP)hook_drawInMTKView);
         g_menuHooked = YES;
     }
-}
-
-static void schedule_hook_retries(void) {
-    double delays[] = {0.3, 1.0, 2.5, 5.0};
-    for (int i = 0; i < 4; i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            install_menu_hook();
-            flu_set_u8(kRvaMenuOpen, 0);
-        });
+    Method tb = class_getInstanceMethod(mtkCls, NSSelectorFromString(@"touchesBegan:withEvent:"));
+    if (tb) {
+        method_setImplementation(tb, (IMP)hook_touchesBegan);
     }
 }
 
@@ -1628,14 +1596,13 @@ static void iris_gate_ctor(void) {
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
         install_menu_hook();
-        schedule_hook_retries();
         if (g_verified) {
             show_floating_ui();
             return;
         }
         if (g_gateVC) return;
         NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:kSavedKeyPref];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             install_menu_hook();
             ensure_gate(saved ?: @"");
         });
