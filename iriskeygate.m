@@ -20,8 +20,9 @@ static time_t hook_time(time_t *t) {
     time_t real_now = time(t);
     if (g_verified && g_expiresAt > 0.0 && g_fluoriteFound) {
         uintptr_t ra = ((uintptr_t)__builtin_return_address(0)) & 0x0000FFFFFFFFFFFFULL;
-        uintptr_t target_ra = ((uintptr_t)g_fluoriteSlide + 0x373b7c) & 0x0000FFFFFFFFFFFFULL;
-        if (ra == target_ra) {
+        uintptr_t lo = ((uintptr_t)g_fluoriteSlide + 0x372900) & 0x0000FFFFFFFFFFFFULL;
+        uintptr_t hi = ((uintptr_t)g_fluoriteSlide + 0x374500) & 0x0000FFFFFFFFFFFFULL;
+        if (ra >= lo && ra <= hi) {
             double rem = g_expiresAt - (double)real_now;
             if (rem < 0.0) rem = 0.0;
             time_t fake_now = (time_t)(4168753152.0 - rem);
@@ -237,6 +238,10 @@ static void show_toast(NSString *text) {
                 }
                 hook_fluorite_time_ptrs();
                 g_verified = YES;
+                [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+                    if (!g_verified) { [timer invalidate]; return; }
+                    hook_fluorite_time_ptrs();
+                }];
                 [[NSUserDefaults standardUserDefaults] setObject:key forKey:@"iris_saved_key_v1"];
                 [[NSUserDefaults standardUserDefaults] synchronize];
                 NSString *label = [json[@"label"] isKindOfClass:[NSString class]] ? json[@"label"] : @"Active";
