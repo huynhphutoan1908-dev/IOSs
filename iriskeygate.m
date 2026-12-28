@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <string.h>
 #import <time.h>
@@ -59,6 +60,7 @@ static BOOL g_verified = NO;
 static time_t g_expiresAt = 0;
 static NSString *g_activeKey = @"";
 static BOOL g_menuHooked = NO;
+__weak static id g_fluMtkView = nil;
 static uintptr_t g_fluBase = 0;
 static NSInteger g_uiLang = 0; // 0=EN, 1=VI, 2=RU, 3=ES, 4=PT, 5=ZH, 6=TH
 
@@ -429,9 +431,8 @@ static void ensure_gate(NSString *autoVerifyKey);
             (id)[UIColor colorWithRed:0.13 green:0.77 blue:0.37 alpha:1.0].CGColor,
             (id)[UIColor colorWithRed:0.00 green:0.96 blue:1.00 alpha:1.0].CGColor,
         ];
-        CAShapeLayer *mask = [CAShapeLayer layer];
-        mask.path = [UIBezierPath bezierPathWithOvalInRect:self.bounds].CGPath;
-        grad.mask = mask;
+        grad.cornerRadius = self.bounds.size.width * 0.5;
+        grad.masksToBounds = YES;
         [self.layer addSublayer:grad];
 
         CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
@@ -1482,6 +1483,9 @@ static void hide_floating_ui(void) {
 }
 
 static void show_floating_ui(void) {
+    if (g_fluMtkView && [g_fluMtkView respondsToSelector:@selector(setPaused:)]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(g_fluMtkView, @selector(setPaused:), NO);
+    }
     UIWindow *win = active_window();
     if (!win) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1538,9 +1542,12 @@ static void ensure_gate(NSString *autoVerifyKey) {
 }
 
 static IMP orig_drawInMTKView = NULL;
+static IMP orig_loadView = NULL;
+
 static void hook_drawInMTKView(id self, SEL _cmd, id view) {
     // Always suppress Flu stock menu and keep its MTKView non-interactive
     flu_set_u8(kRvaMenuOpen, 0);
+    if (view) g_fluMtkView = view;
     if (view && [view isKindOfClass:[UIView class]]) {
         UIView *v = (UIView *)view;
         if (v.userInteractionEnabled) v.userInteractionEnabled = NO;
@@ -1549,45 +1556,94 @@ static void hook_drawInMTKView(id self, SEL _cmd, id view) {
     if (!g_verified) {
         flu_set_u8(kRvaAimMaster, 0);
         flu_set_u8(kRvaEspMaster, 0);
+        if (view && [view respondsToSelector:@selector(setPaused:)]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(view, @selector(setPaused:), YES);
+        }
         return;
     }
     if (g_expiresAt > 0 && time(NULL) >= g_expiresAt) {
         g_verified = NO;
         flu_set_u8(kRvaAimMaster, 0);
         flu_set_u8(kRvaEspMaster, 0);
+        if (view && [view respondsToSelector:@selector(setPaused:)]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(view, @selector(setPaused:), YES);
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             hide_floating_ui();
             ensure_gate(@"");
         });
         return;
     }
+    if (view && [view respondsToSelector:@selector(isPaused)] && [view respondsToSelector:@selector(setPaused:)]) {
+        if (((BOOL (*)(id, SEL))objc_msgSend)(view, @selector(isPaused))) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(view, @selector(setPaused:), NO);
+        }
+    }
     if (orig_drawInMTKView) {
         ((void (*)(id, SEL, id))orig_drawInMTKView)(self, _cmd, view);
     }
 }
 
-// Block Flu's 3-finger tap menu toggle completely
-static void hook_touchesBegan(id self, SEL _cmd, NSSet *touches, UIEvent *event) {
+static void hook_loadView(id self, SEL _cmd) {
+    if (orig_loadView) {
+        ((void (*)(id, SEL))orig_loadView)(self, _cmd);
+    }
     flu_set_u8(kRvaMenuOpen, 0);
+    if ([self respondsToSelector:@selector(view)]) {
+        UIView *v = ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view));
+        if (v && v.userInteractionEnabled) v.userInteractionEnabled = NO;
+    }
+}
+
+// Block Flu's touch input and 3-finger tap menu toggle completely
+static void hook_touchesNoop(id self, SEL _cmd, NSSet *touches, UIEvent *event) {
+    flu_set_u8(kRvaMenuOpen, 0);
+}
+static void hook_updateIONoop(id self, SEL _cmd, UIEvent *event) {
+    flu_set_u8(kRvaMenuOpen, 0);
+}
+static id hook_hitTestNil(id self, SEL _cmd, CGPoint pt, UIEvent *event) {
+    return nil;
+}
+static BOOL hook_pointInsideNo(id self, SEL _cmd, CGPoint pt, UIEvent *event) {
+    return NO;
 }
 
 static void install_menu_hook(void) {
     if (g_menuHooked) return;
     Class mtkCls = NSClassFromString(@"_V8h5zVc");
     if (!mtkCls) return;
+    Method lv = class_getInstanceMethod(mtkCls, @selector(loadView));
+    if (lv) {
+        orig_loadView = method_setImplementation(lv, (IMP)hook_loadView);
+    }
     Method m = class_getInstanceMethod(mtkCls, NSSelectorFromString(@"drawInMTKView:"));
     if (m) {
         orig_drawInMTKView = method_setImplementation(m, (IMP)hook_drawInMTKView);
         g_menuHooked = YES;
     }
-    Method tb = class_getInstanceMethod(mtkCls, NSSelectorFromString(@"touchesBegan:withEvent:"));
-    if (tb) {
-        method_setImplementation(tb, (IMP)hook_touchesBegan);
+    for (NSString *selName in @[@"touchesBegan:withEvent:", @"touchesMoved:withEvent:", @"touchesEnded:withEvent:", @"touchesCancelled:withEvent:"]) {
+        Method tm = class_getInstanceMethod(mtkCls, NSSelectorFromString(selName));
+        if (tm) method_setImplementation(tm, (IMP)hook_touchesNoop);
+    }
+    Method uio = class_getInstanceMethod(mtkCls, NSSelectorFromString(@"updateIOWithTouchEvent:"));
+    if (uio) method_setImplementation(uio, (IMP)hook_updateIONoop);
+
+    Class vwCls = NSClassFromString(@"_V7r4nVw");
+    if (vwCls) {
+        Method ht = class_getInstanceMethod(vwCls, @selector(hitTest:withEvent:));
+        if (ht) method_setImplementation(ht, (IMP)hook_hitTestNil);
+    }
+    Class cvCls = NSClassFromString(@"_V2w6jCv");
+    if (cvCls) {
+        Method pi = class_getInstanceMethod(cvCls, @selector(pointInside:withEvent:));
+        if (pi) method_setImplementation(pi, (IMP)hook_pointInsideNo);
     }
 }
 
 __attribute__((constructor))
 static void iris_gate_ctor(void) {
+    install_menu_hook();
     NSNumber *langNum = [[NSUserDefaults standardUserDefaults] objectForKey:kSavedLangPref];
     if (langNum) g_uiLang = [langNum integerValue];
 
