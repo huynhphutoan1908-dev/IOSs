@@ -136,7 +136,8 @@ static inline void iris_apply_streamproof(BOOL on) {
     if (!b) return;
     id mtk = g_fluMtkView;
     if (!mtk) {
-        mtk = *(__unsafe_unretained id *)(b + kRvaFluMtkView);
+        void *rawPtr = *(void **)(b + kRvaFluMtkView);
+        if (rawPtr) mtk = (__bridge id)rawPtr;
     }
     if (mtk) {
         ((void (*)(id, BOOL))(b + kRvaFnApplyStreamproof))(mtk, on);
