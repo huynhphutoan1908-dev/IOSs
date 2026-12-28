@@ -43,6 +43,7 @@ jobs:
             -fobjc-arc \
             -framework Foundation \
             -framework UIKit \
+            -framework QuartzCore \
             -Wl,-install_name,@rpath/iriskeygate.dylib \
             -o iriskeygate.dylib \
             iriskeygate.m
