@@ -16,6 +16,7 @@ void iris_standalone_set_streamproof(BOOL enabled);
 void iris_standalone_start(BOOL isVerified, BOOL hasFlu);
 void iris_standalone_set_verified(BOOL isVerified);
 NSString *iris_standalone_status(void);
+BOOL iris_reset_guest_account(void);
 
 #ifdef __cplusplus
 }

@@ -104,11 +104,16 @@ static const char *(*p_il2cpp_field_get_name)(void *field) = NULL;
 static size_t (*p_il2cpp_field_get_offset)(void *field) = NULL;
 static void *(*p_il2cpp_object_get_class)(void *obj) = NULL;
 static void *(*p_il2cpp_class_get_parent)(void *klass) = NULL;
+static void *(*p_il2cpp_class_get_type)(void *klass) = NULL;
+static void *(*p_il2cpp_type_get_object)(void *type) = NULL;
+static void *(*p_il2cpp_runtime_invoke)(void *method, void *obj, void **params, void **exc) = NULL;
 static void *(*p_il2cpp_thread_attach)(void *domain) = NULL;
 static BOOL  (*p_il2cpp_method_is_instance)(void *method) = NULL;
 
 static BOOL g_il2cppReady = NO;
 static void *g_clsPlayer = NULL;
+static void *g_playerSysType = NULL;
+static void *(*fn_FindObjectsOfType)(void *sysType) = NULL;
 static void *(*fn_CurrentMatch)(void) = NULL;
 static void *(*fn_CurrentLocalPlayer)(void) = NULL;
 
@@ -209,6 +214,9 @@ static BOOL resolve_il2cpp(void) {
     p_il2cpp_field_get_offset = uf_dlsym(ufHandle, "il2cpp_field_get_offset");
     p_il2cpp_object_get_class = uf_dlsym(ufHandle, "il2cpp_object_get_class");
     p_il2cpp_class_get_parent = uf_dlsym(ufHandle, "il2cpp_class_get_parent");
+    p_il2cpp_class_get_type = uf_dlsym(ufHandle, "il2cpp_class_get_type");
+    p_il2cpp_type_get_object = uf_dlsym(ufHandle, "il2cpp_type_get_object");
+    p_il2cpp_runtime_invoke = uf_dlsym(ufHandle, "il2cpp_runtime_invoke");
     p_il2cpp_thread_attach = uf_dlsym(ufHandle, "il2cpp_thread_attach");
     p_il2cpp_method_is_instance = uf_dlsym(ufHandle, "il2cpp_method_is_instance");
 
@@ -227,11 +235,19 @@ static BOOL resolve_il2cpp(void) {
     void *clsPickup = find_class_in_domain("COW", "AutoPickUpHelper");
     void *clsCam    = find_class_in_domain("UnityEngine", "Camera");
     void *clsScreen = find_class_in_domain("UnityEngine", "Screen");
+    void *clsObj    = find_class_in_domain("UnityEngine", "Object");
     void *clsTf     = find_class_in_domain("UnityEngine", "Transform");
     void *clsRS     = find_class_in_domain("UnityEngine", "RenderSettings");
 
     if (!clsFacade || !clsPlayer || !clsCam || !clsTf) return NO;
     g_clsPlayer = clsPlayer;
+    if (p_il2cpp_class_get_type && p_il2cpp_type_get_object) {
+        void *t = p_il2cpp_class_get_type(clsPlayer);
+        if (t) g_playerSysType = p_il2cpp_type_get_object(t);
+    }
+    if (clsObj) {
+        fn_FindObjectsOfType = static_method_ptr(clsObj, "FindObjectsOfType", 1);
+    }
 
     fn_CurrentMatch         = method_ptr(clsFacade, "CurrentMatch", 0);
     fn_CurrentLocalPlayer   = method_ptr(clsFacade, "CurrentLocalPlayer", 0);
@@ -404,6 +420,22 @@ NSString *iris_standalone_status(void) {
             g_diagMatch ? @"OK" : @"NO",
             g_diagPlayers,
             g_diagCam ? @"OK" : @"NO"];
+}
+
+BOOL iris_reset_guest_account(void) {
+    if (!resolve_il2cpp() && !p_il2cpp_runtime_invoke) return NO;
+    if (!p_il2cpp_runtime_invoke) return NO;
+    void *clsMSDK = find_class_in_domain("GarenaMSDK", "GarenaMSDKMgr");
+    if (!clsMSDK) return NO;
+    void *mInst = p_il2cpp_class_get_method_from_name(clsMSDK, "get_Instance", 0);
+    void *mReset = p_il2cpp_class_get_method_from_name(clsMSDK, "ResetGuest", 0);
+    if (!mInst || !mReset) return NO;
+    void *exc = NULL;
+    void *inst = p_il2cpp_runtime_invoke(mInst, NULL, NULL, &exc);
+    if (exc || !inst) return NO;
+    exc = NULL;
+    p_il2cpp_runtime_invoke(mReset, inst, NULL, &exc);
+    return (exc == NULL);
 }
 
 #pragma mark - Anti-Ban Layer (Standalone Mach-O GOT Rebinding + ObjC Swizzle)
@@ -1177,6 +1209,30 @@ static BOOL g_lastInstLoot = NO;
     void *local = fn_CurrentLocalPlayer ? fn_CurrentLocalPlayer() : NULL;
     void *players[100];
     int pCount = collect_players_from_match(match, players, 100);
+    if (pCount == 0 && fn_FindObjectsOfType && g_playerSysType) {
+        static int s_findTick = 0;
+        static void *s_cachedPlayers[100];
+        static int s_cachedCount = 0;
+        if (s_findTick++ % 15 == 0) {
+            s_cachedCount = 0;
+            void *arr = fn_FindObjectsOfType(g_playerSysType);
+            if (arr && (uintptr_t)arr > 0x100000) {
+                int32_t arrLen = *(int32_t *)((uint8_t *)arr + 0x18);
+                if (arrLen > 0 && arrLen <= 120) {
+                    void **elems = (void **)((uint8_t *)arr + 0x20);
+                    for (int i = 0; i < arrLen && s_cachedCount < 100; i++) {
+                        if (elems[i] && (uintptr_t)elems[i] > 0x100000) {
+                            s_cachedPlayers[s_cachedCount++] = elems[i];
+                        }
+                    }
+                }
+            }
+        }
+        if (s_cachedCount > 0) {
+            memcpy(players, s_cachedPlayers, (size_t)s_cachedCount * sizeof(void *));
+            pCount = s_cachedCount;
+        }
+    }
     g_diagPlayers = pCount;
 
     // Misc: NoSpread & ShotDelay via PlayerAttributes

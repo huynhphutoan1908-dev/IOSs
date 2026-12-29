@@ -653,6 +653,11 @@ static void ensure_gate(NSString *autoVerifyKey);
     topbar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
     [win addSubview:topbar];
 
+    UIPanGestureRecognizer *winPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleWinPan:)];
+    [topbar addGestureRecognizer:winPan];
+    UIPanGestureRecognizer *sbPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleWinPan:)];
+    [sidebar addGestureRecognizer:sbPan];
+
     self.topTitleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, 82, 34)];
     self.topTitleLbl.font = [UIFont boldSystemFontOfSize:12];
     self.topTitleLbl.textColor = iris_accent();
@@ -699,6 +704,17 @@ static void ensure_gate(NSString *autoVerifyKey);
     [self.countdownTimer invalidate];
     self.countdownTimer = nil;
     if (g_bubble) g_bubble.hidden = NO;
+}
+
+- (void)handleWinPan:(UIPanGestureRecognizer *)pan {
+    CGPoint delta = [pan translationInView:self];
+    CGPoint nc = CGPointMake(self.win.center.x + delta.x, self.win.center.y + delta.y);
+    CGFloat hw = self.win.bounds.size.width * 0.5;
+    CGFloat hh = self.win.bounds.size.height * 0.5;
+    nc.x = fmax(hw + 4.0, fmin(self.bounds.size.width - hw - 4.0, nc.x));
+    nc.y = fmax(hh + 4.0, fmin(self.bounds.size.height - hh - 4.0, nc.y));
+    self.win.center = nc;
+    [pan setTranslation:CGPointZero inView:self];
 }
 
 - (void)onTabTap:(UIButton *)sender {
@@ -1401,6 +1417,22 @@ static void ensure_gate(NSString *autoVerifyKey);
         [self addToggleRow:tr(@"Creator Badge", @"Huy hiệu Creator")
                        get:^BOOL { return flu_get_u8(kRvaMiscBadge) != 0; }
                        set:^(BOOL v) { flu_set_u8(kRvaMiscBadge, v ? 1 : 0); }];
+
+        UIButton *resetGuestBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        resetGuestBtn.layer.cornerRadius = 8;
+        resetGuestBtn.backgroundColor = [UIColor colorWithRed:0.94 green:0.27 blue:0.27 alpha:0.16];
+        resetGuestBtn.layer.borderWidth = 1.0;
+        resetGuestBtn.layer.borderColor = [UIColor colorWithRed:0.94 green:0.27 blue:0.27 alpha:0.38].CGColor;
+        [resetGuestBtn setTitle:tr(@"Reset Guest Account", @"Reset Acc Khách") forState:UIControlStateNormal];
+        [resetGuestBtn setTitleColor:[UIColor colorWithRed:0.99 green:0.65 blue:0.65 alpha:1.0] forState:UIControlStateNormal];
+        resetGuestBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+        [resetGuestBtn.heightAnchor constraintEqualToConstant:34].active = YES;
+        __weak UIButton *weakResetBtn = resetGuestBtn;
+        [resetGuestBtn addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+            BOOL ok = iris_reset_guest_account();
+            [weakResetBtn setTitle:(ok ? tr(@"Guest Reset OK!", @"Đã Reset Acc Khách!") : tr(@"Reset Failed (Not Ready)", @"Reset thất bại (Chưa sẵn sàng)")) forState:UIControlStateNormal];
+        }] forControlEvents:UIControlEventTouchUpInside];
+        [self.contentStack addArrangedSubview:resetGuestBtn];
 
     } else {
         UIView *info = [self makeRowCard:48];
