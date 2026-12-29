@@ -368,32 +368,34 @@ static int collect_players_from_list(void *listObj, void **outPlayers, int maxPl
 }
 
 static int collect_players_safe(void *match, void **outPlayers, int maxPlayers, BOOL allowFallback) {
+    int n = 0;
     if (is_valid_ptr(match) && g_clsPlayerMgr && fn_GetMergedPlayers && p_il2cpp_object_get_class) {
         for (uintptr_t off = 0x10; off <= 0x200; off += 8) {
             void *cand = *(void **)((uint8_t *)match + off);
             if (!is_valid_ptr(cand)) continue;
             if (p_il2cpp_object_get_class(cand) == g_clsPlayerMgr) {
                 void *listObj = fn_GetMergedPlayers(cand);
-                int n = collect_players_from_list(listObj, outPlayers, maxPlayers);
-                if (n > 0) return n;
+                n = collect_players_from_list(listObj, outPlayers, maxPlayers);
                 break;
             }
         }
     }
-    if (!allowFallback || !g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return 0;
+    if (!allowFallback || !g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return n;
     void *args[1] = { g_playerSysType };
     void *exc = NULL;
     void *arr = p_il2cpp_runtime_invoke(g_mFindObjectsOfType, NULL, args, &exc);
-    if (exc || !is_valid_ptr(arr)) return 0;
+    if (exc || !is_valid_ptr(arr)) return n;
     int32_t arrLen = *(int32_t *)((uint8_t *)arr + 0x18);
-    if (arrLen <= 0 || arrLen > 256) return 0;
+    if (arrLen <= 0 || arrLen > 256) return n;
     void **elems = (void **)((uint8_t *)arr + 0x20);
-    int n = 0;
     for (int i = 0; i < arrLen && n < maxPlayers; i++) {
         void *p = elems[i];
-        if (is_player_instance(p)) {
-            outPlayers[n++] = p;
+        if (!is_player_instance(p)) continue;
+        BOOL dup = NO;
+        for (int j = 0; j < n; j++) {
+            if (outPlayers[j] == p) { dup = YES; break; }
         }
+        if (!dup) outPlayers[n++] = p;
     }
     return n;
 }
@@ -988,6 +990,7 @@ static void iris_antiban_init(void) {
 - (CAShapeLayer *)hpFillLayerAtIndex:(NSUInteger)idx {
     while (_hpFillPool.count <= idx) {
         CAShapeLayer *l = [CAShapeLayer layer];
+        l.actions = @{@"path": [NSNull null], @"hidden": [NSNull null], @"fillColor": [NSNull null], @"bounds": [NSNull null], @"position": [NSNull null]};
         l.hidden = YES;
         [self.layer addSublayer:l];
         [_hpFillPool addObject:l];
@@ -1000,6 +1003,7 @@ static void iris_antiban_init(void) {
     if (scale <= 0) scale = 1.0;
     while (_textPool.count <= idx) {
         CATextLayer *t = [CATextLayer layer];
+        t.actions = @{@"string": [NSNull null], @"hidden": [NSNull null], @"frame": [NSNull null], @"bounds": [NSNull null], @"position": [NSNull null], @"foregroundColor": [NSNull null]};
         t.contentsScale = scale;
         t.alignmentMode = kCAAlignmentCenter;
         t.truncationMode = kCATruncationEnd;
@@ -1405,7 +1409,6 @@ static BOOL g_lastInstLoot = NO;
         if (localTeam >= 0 && fn_GetTeamIndex && fn_GetTeamIndex(p) == localTeam) continue;
         if (fn_GetIsDieing && fn_GetIsDieing(p)) continue;
         if (fn_GetIsDead && fn_GetIsDead(p)) continue;
-        if (fn_GetIsAvatarInitialized && !fn_GetIsAvatarInitialized(p)) continue;
 
         void *headTF = fn_GetHeadTF ? fn_GetHeadTF(p) : NULL;
         void *rootTF = fn_RootTF ? fn_RootTF(p) : NULL;
