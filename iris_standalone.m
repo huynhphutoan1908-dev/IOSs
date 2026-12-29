@@ -159,6 +159,7 @@ static void *(*fn_CameraMain)(void) = NULL;
 static void  (*fn_WorldToScreenInjected)(void *cam, Vec3 *pos, int eye, Vec3 *out) = NULL;
 static void  (*fn_CameraSetAspect)(void *cam, float aspect) = NULL;
 static void *(*fn_CameraCurrent)(void) = NULL;
+static void *(*fn_ComponentGetTransform)(void *comp) = NULL;
 static int   (*fn_ScreenGetWidth)(void) = NULL;
 static int   (*fn_ScreenGetHeight)(void) = NULL;
 static void  (*fn_TransformGetPosInjected)(void *tf, Vec3 *out) = NULL;
@@ -242,6 +243,7 @@ static BOOL resolve_il2cpp(void) {
     void *clsCam    = find_class_in_domain("UnityEngine", "Camera");
     void *clsScreen = find_class_in_domain("UnityEngine", "Screen");
     void *clsObj    = find_class_in_domain("UnityEngine", "Object");
+    void *clsComp   = find_class_in_domain("UnityEngine", "Component");
     void *clsTf     = find_class_in_domain("UnityEngine", "Transform");
     void *clsRS     = find_class_in_domain("UnityEngine", "RenderSettings");
 
@@ -277,7 +279,7 @@ static BOOL resolve_il2cpp(void) {
     fn_GetMaxHP             = method_ptr(clsPlayer, "get_MaxHP", 0);
     fn_GetIsDieing          = method_ptr(clsPlayer, "get_IsDieing", 0);
     fn_IsLocalPlayer        = method_ptr(clsPlayer, "IsLocalPlayer", 0);
-    fn_IsLocalTeammate      = NULL;
+    fn_IsLocalTeammate      = method_ptr(clsPlayer, "IsLocalTeammate", 0);
     fn_GetTeamIndex         = method_ptr(clsPlayer, "get_TeamIndex", 0);
     fn_GetNickName          = method_ptr(clsPlayer, "get_NickName", 0);
     fn_IsInVehicle          = method_ptr(clsPlayer, "IsInVehicle", 0);
@@ -308,6 +310,7 @@ static BOOL resolve_il2cpp(void) {
     fn_CameraCurrent        = method_ptr(clsCam, "get_current", 0);
     fn_WorldToScreenInjected = method_ptr(clsCam, "WorldToScreenPoint_Injected", 3);
     fn_CameraSetAspect      = method_ptr(clsCam, "set_aspect", 1);
+    fn_ComponentGetTransform = clsComp ? method_ptr(clsComp, "get_transform", 0) : NULL;
     if (clsScreen) {
         fn_ScreenGetWidth   = static_method_ptr(clsScreen, "get_width", 0);
         fn_ScreenGetHeight  = static_method_ptr(clsScreen, "get_height", 0);
@@ -362,7 +365,7 @@ static int collect_players_from_list(void *listObj, void **outPlayers, int maxPl
     return n;
 }
 
-static int collect_players_safe(void *match, void **outPlayers, int maxPlayers) {
+static int collect_players_safe(void *match, void **outPlayers, int maxPlayers, BOOL allowFallback) {
     if (is_valid_ptr(match) && g_clsPlayerMgr && fn_GetMergedPlayers && p_il2cpp_object_get_class) {
         for (uintptr_t off = 0x10; off <= 0x200; off += 8) {
             void *cand = *(void **)((uint8_t *)match + off);
@@ -375,7 +378,7 @@ static int collect_players_safe(void *match, void **outPlayers, int maxPlayers) 
             }
         }
     }
-    if (!g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return 0;
+    if (!allowFallback || !g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return 0;
     void *args[1] = { g_playerSysType };
     void *exc = NULL;
     void *arr = p_il2cpp_runtime_invoke(g_mFindObjectsOfType, NULL, args, &exc);
@@ -1213,16 +1216,41 @@ static BOOL g_lastInstLoot = NO;
     if (!is_valid_ptr(local)) local = NULL;
     void *players[100];
     int pCount = 0;
+
+    static void *s_lastMatch = NULL;
+    static int s_findTick = 0;
+    static void *s_cachedPlayers[100];
+    static int s_cachedCount = 0;
+    static void *s_nickPtrs[100];
+    static NSString *s_nickVals[100];
+    static int s_nickCount = 0;
+
+    if (!g_diagMatch || match != s_lastMatch) {
+        s_lastMatch = match;
+        s_cachedCount = 0;
+        s_findTick = 0;
+        for (int k = 0; k < s_nickCount; k++) s_nickVals[k] = nil;
+        s_nickCount = 0;
+    }
+
     if (g_diagMatch) {
-        static int s_findTick = 0;
-        static void *s_cachedPlayers[100];
-        static int s_cachedCount = 0;
-        if (s_findTick++ % 15 == 0) {
-            s_cachedCount = collect_players_safe(match, s_cachedPlayers, 100);
+        if ((s_findTick % 5) == 0) {
+            BOOL allowFb = ((s_findTick % 30) == 0);
+            int nc = collect_players_safe(match, s_cachedPlayers, 100, allowFb);
+            if (nc > 0 || allowFb) s_cachedCount = nc;
         }
+        s_findTick++;
         if (s_cachedCount > 0) {
             memcpy(players, s_cachedPlayers, (size_t)s_cachedCount * sizeof(void *));
             pCount = s_cachedCount;
+        }
+    }
+    if (!local && pCount > 0 && fn_IsLocalPlayer) {
+        for (int i = 0; i < pCount; i++) {
+            if (is_player_instance(players[i]) && fn_IsLocalPlayer(players[i])) {
+                local = players[i];
+                break;
+            }
         }
     }
     g_diagPlayers = pCount;
@@ -1352,7 +1380,12 @@ static BOOL g_lastInstLoot = NO;
     float bestScore = 1e9f;
 
     Vec3 camPos = {0, 0, 0};
-    if (local) {
+    BOOL hasCamPos = NO;
+    if (cam && fn_ComponentGetTransform) {
+        void *camTF = fn_ComponentGetTransform(cam);
+        if (is_valid_ptr(camTF)) hasCamPos = get_tf_pos(camTF, &camPos);
+    }
+    if (!hasCamPos && local) {
         void *ltf = fn_GetHeadTF ? fn_GetHeadTF(local) : NULL;
         if (!ltf && fn_RootTF) ltf = fn_RootTF(local);
         if (ltf) get_tf_pos(ltf, &camPos);
@@ -1364,8 +1397,9 @@ static BOOL g_lastInstLoot = NO;
     int localTeam = (local && fn_GetTeamIndex) ? fn_GetTeamIndex(local) : -1;
     for (int i = 0; i < pCount; i++) {
         void *p = players[i];
-        if (!p || p == local) continue;
+        if (!is_player_instance(p) || p == local) continue;
         if (fn_IsLocalPlayer && fn_IsLocalPlayer(p)) continue;
+        if (fn_IsLocalTeammate && fn_IsLocalTeammate(p)) continue;
         if (localTeam >= 0 && fn_GetTeamIndex && fn_GetTeamIndex(p) == localTeam) continue;
         if (fn_GetIsDieing && fn_GetIsDieing(p)) continue;
         if (fn_GetIsAvatarInitialized && !fn_GetIsAvatarInitialized(p)) continue;
@@ -1443,7 +1477,20 @@ static BOOL g_lastInstLoot = NO;
                 hpLayer.path = [UIBezierPath bezierPathWithRect:CGRectMake(barX, boxY + (bh - fillH), barW, fillH)].CGPath;
             }
             if (espNick || espDist) {
-                NSString *nick = (espNick && fn_GetNickName) ? il2cpp_str_to_ns(fn_GetNickName(p)) : @"";
+                NSString *nick = @"";
+                if (espNick && fn_GetNickName) {
+                    for (int k = 0; k < s_nickCount; k++) {
+                        if (s_nickPtrs[k] == p) { nick = s_nickVals[k]; break; }
+                    }
+                    if (nick.length == 0) {
+                        nick = il2cpp_str_to_ns(fn_GetNickName(p));
+                        if (nick.length > 0 && s_nickCount < 100) {
+                            s_nickPtrs[s_nickCount] = p;
+                            s_nickVals[s_nickCount] = nick;
+                            s_nickCount++;
+                        }
+                    }
+                }
                 NSString *labelStr = nil;
                 if (espNick && espDist) {
                     labelStr = (nick.length > 0) ? [NSString stringWithFormat:@"%@  %.0fm", nick, dist] : [NSString stringWithFormat:@"%.0fm", dist];
@@ -1552,13 +1599,11 @@ static BOOL g_lastInstLoot = NO;
 
     if (bestTarget && local && fn_SetAimRotation) {
         Quat targetQ = look_rotation(camPos, bestBonePos);
-        if (aimSmooth > 0.001f) {
-            if (aimSmooth < 0.99f && fn_GetAimRotation) {
-                Quat curQ = fn_GetAimRotation(local);
-                targetQ = quat_slerp(curQ, targetQ, aimSmooth);
-            }
-            fn_SetAimRotation(local, targetQ, YES);
+        if (aimSmooth > 0.01f && aimSmooth < 0.99f && fn_GetAimRotation) {
+            Quat curQ = fn_GetAimRotation(local);
+            targetQ = quat_slerp(curQ, targetQ, aimSmooth);
         }
+        fn_SetAimRotation(local, targetQ, NO);
     } else if (g_cfgShadow[0x5f1a58] && local && fn_SetAimRotation) {
         // Spinbot (0x5f1a58 + SpinSpeed 0x5f1a5c in deg/s)
         float spinSpeed = *(float *)(g_cfgShadow + 0x5f1a5c);
@@ -1581,6 +1626,7 @@ void iris_standalone_start(BOOL isVerified, BOOL hasFlu) {
     if (hasFlu) return;
     if (!g_espLink) {
         g_espLink = [CADisplayLink displayLinkWithTarget:[IrisStandaloneDriver class] selector:@selector(onTick:)];
+        g_espLink.preferredFramesPerSecond = 30;
         [g_espLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
 }
