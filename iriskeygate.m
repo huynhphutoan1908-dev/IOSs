@@ -1440,9 +1440,10 @@ static void ensure_gate(NSString *autoVerifyKey);
         kLbl.translatesAutoresizingMaskIntoConstraints = NO;
         kLbl.text = flu_is_loaded()
             ? [NSString stringWithFormat:@"OB56 1.2.1 | 1.35.1 • Key: %@", g_activeKey ?: @"Active"]
-            : [NSString stringWithFormat:@"%@ • %@", g_activeKey ?: @"Active", iris_standalone_status()];
+            : [NSString stringWithFormat:@"Key: %@\n%@", g_activeKey ?: @"Active", iris_standalone_status()];
         kLbl.textColor = [UIColor whiteColor];
-        kLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightSemibold];
+        kLbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+        kLbl.numberOfLines = 0;
         [info addSubview:kLbl];
 
         UILabel *tLbl = [[UILabel alloc] init];

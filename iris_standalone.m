@@ -321,6 +321,16 @@ static int g_diagMatch = 0;
 static int g_diagPlayers = 0;
 static int g_diagCam = 0;
 
+static inline BOOL is_player_instance(const void *p) {
+    if (!is_valid_ptr(p) || !p_il2cpp_object_get_class) return NO;
+    void *c = p_il2cpp_object_get_class((void *)p);
+    while (c) {
+        if (c == g_clsPlayer) return YES;
+        c = p_il2cpp_class_get_parent ? p_il2cpp_class_get_parent(c) : NULL;
+    }
+    return NO;
+}
+
 static int collect_players_safe(void **outPlayers, int maxPlayers) {
     if (!g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return 0;
     void *args[1] = { g_playerSysType };
@@ -328,12 +338,12 @@ static int collect_players_safe(void **outPlayers, int maxPlayers) {
     void *arr = p_il2cpp_runtime_invoke(g_mFindObjectsOfType, NULL, args, &exc);
     if (exc || !is_valid_ptr(arr)) return 0;
     int32_t arrLen = *(int32_t *)((uint8_t *)arr + 0x18);
-    if (arrLen <= 0 || arrLen > 120) return 0;
+    if (arrLen <= 0 || arrLen > 256) return 0;
     void **elems = (void **)((uint8_t *)arr + 0x20);
     int n = 0;
     for (int i = 0; i < arrLen && n < maxPlayers; i++) {
         void *p = elems[i];
-        if (is_valid_ptr(p) && p_il2cpp_object_get_class(p) == g_clsPlayer) {
+        if (is_player_instance(p)) {
             outPlayers[n++] = p;
         }
     }
