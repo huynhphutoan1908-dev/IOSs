@@ -138,6 +138,7 @@ static int   (*fn_GetTeamIndex)(void *player) = NULL;
 static void *(*fn_GetNickName)(void *player) = NULL;
 static BOOL  (*fn_IsInVehicle)(void *player) = NULL;
 static BOOL  (*fn_IsVisible)(void *player) = NULL;
+static BOOL  (*fn_GetIsAvatarInitialized)(void *player) = NULL;
 static BOOL  (*fn_IsFiring)(void *player) = NULL;
 static BOOL  (*fn_GetIsSighting)(void *player) = NULL;
 static Quat  (*fn_GetAimRotation)(void *player) = NULL;
@@ -281,6 +282,7 @@ static BOOL resolve_il2cpp(void) {
     fn_GetNickName          = method_ptr(clsPlayer, "get_NickName", 0);
     fn_IsInVehicle          = method_ptr(clsPlayer, "IsInVehicle", 0);
     fn_IsVisible            = method_ptr(clsPlayer, "IsVisible", 0);
+    fn_GetIsAvatarInitialized = method_ptr(clsPlayer, "get_IsAvatarInitialized", 0);
     fn_IsFiring             = method_ptr(clsPlayer, "IsFiring", 0);
     fn_GetIsSighting        = method_ptr(clsPlayer, "get_IsSighting", 0);
     fn_GetAimRotation       = method_ptr(clsPlayer, "GetAimRotation", 0);
@@ -1273,6 +1275,18 @@ static BOOL g_lastInstLoot = NO;
         fn_DoAutoPickUp();
     }
 
+    // Misc: Ghost Mode (COW.GamePlay.Player + 0x88C = NBIALNHJLEI / WaitForForceSync)
+    static BOOL g_lastGhost = NO;
+    BOOL ghostOn = g_cfgShadow[0x5f1a62] != 0;
+    if (ghostOn || g_lastGhost) {
+        if (local && is_valid_ptr(local)) {
+            *(uint8_t *)((uint8_t *)local + 0x88C) = ghostOn ? 1 : 0;
+            g_lastGhost = ghostOn;
+        } else if (!ghostOn) {
+            g_lastGhost = NO;
+        }
+    }
+
     if (!cam) return;
 
     BOOL espOn = g_cfgShadow[0x5f19a8] != 0;
@@ -1354,6 +1368,7 @@ static BOOL g_lastInstLoot = NO;
         if (fn_IsLocalPlayer && fn_IsLocalPlayer(p)) continue;
         if (localTeam >= 0 && fn_GetTeamIndex && fn_GetTeamIndex(p) == localTeam) continue;
         if (fn_GetIsDieing && fn_GetIsDieing(p)) continue;
+        if (fn_GetIsAvatarInitialized && !fn_GetIsAvatarInitialized(p)) continue;
 
         void *headTF = fn_GetHeadTF ? fn_GetHeadTF(p) : NULL;
         void *rootTF = fn_RootTF ? fn_RootTF(p) : NULL;
@@ -1362,12 +1377,14 @@ static BOOL g_lastInstLoot = NO;
         Vec3 headW = {0}, rootW = {0};
         if (!get_tf_pos(headTF, &headW) || !get_tf_pos(rootTF, &rootW)) continue;
 
+        float dx = rootW.x - camPos.x, dy = rootW.y - camPos.y, dz = rootW.z - camPos.z;
+        float dist = sqrtf(dx*dx + dy*dy + dz*dz);
+        if (!isfinite(dist) || dist > 400.0f) continue;
+
         CGPoint headS = {0}, rootS = {0};
         if (!w2s(cam, headW, sw, sh, &headS) || !w2s(cam, rootW, sw, sh, &rootS)) continue;
 
         nearby++;
-        float dx = rootW.x - camPos.x, dy = rootW.y - camPos.y, dz = rootW.z - camPos.z;
-        float dist = sqrtf(dx*dx + dy*dy + dz*dz);
         float curHP = fn_GetCurHP ? fn_GetCurHP(p) : 200.0f;
         float maxHP = fn_GetMaxHP ? fn_GetMaxHP(p) : 200.0f;
         if (!isfinite(curHP) || curHP < 0.0f) curHP = 0.0f;
@@ -1461,7 +1478,7 @@ static BOOL g_lastInstLoot = NO;
 
             float score = fovDist;
             if (priorityIdx == 0) score = dist;
-            else if (priorityIdx == 2) score = curHP;
+            else if (priorityIdx == 2) score = curHP * 99999.0f + fminf(cx*cx + cy*cy, 100000.0f);
 
             if (score < bestScore) {
                 bestScore = score;

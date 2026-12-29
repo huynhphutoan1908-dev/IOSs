@@ -52,6 +52,7 @@ static const uintptr_t kRvaMiscSpinbot     = 0x5f1a58; // uint8_t
 static const uintptr_t kRvaMiscSpinSpeed   = 0x5f1a5c; // float (180..2160)
 static const uintptr_t kRvaMiscBadge       = 0x5f1a60; // uint8_t
 static const uintptr_t kRvaMiscAutoFire    = 0x5f1a61; // uint8_t
+static const uintptr_t kRvaMiscGhost       = 0x5f1a62; // uint8_t
 static const uintptr_t kRvaMiscShotDelay   = 0x5f1a64; // float (0..0.5)
 
 static const uintptr_t kRvaSetStreamproof  = 0x5f1a68; // uint8_t
@@ -1417,6 +1418,9 @@ static void ensure_gate(NSString *autoVerifyKey);
         [self addToggleRow:tr(@"Creator Badge", @"Huy hiệu Creator")
                        get:^BOOL { return flu_get_u8(kRvaMiscBadge) != 0; }
                        set:^(BOOL v) { flu_set_u8(kRvaMiscBadge, v ? 1 : 0); }];
+        [self addToggleRow:tr(@"Ghost Mode", @"Chế độ Ghost")
+                       get:^BOOL { return flu_get_u8(kRvaMiscGhost) != 0; }
+                       set:^(BOOL v) { flu_set_u8(kRvaMiscGhost, v ? 1 : 0); }];
 
         UIButton *resetGuestBtn = [UIButton buttonWithType:UIButtonTypeSystem];
         resetGuestBtn.layer.cornerRadius = 8;
