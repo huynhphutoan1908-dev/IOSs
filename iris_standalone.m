@@ -201,6 +201,7 @@ static void *uf_dlsym(void *ufHandle, const char *sym) {
     return p ? p : dlsym(RTLD_DEFAULT, sym);
 }
 
+static inline BOOL is_unity_alive(const void *obj);
 static void (*orig_MJG_LateUpdate)(void *self, void *methodInfo) = NULL;
 static Quat (*orig_GetAimRotation)(void *player, void *methodInfo) = NULL;
 static volatile int g_hookAimPending = 0;
