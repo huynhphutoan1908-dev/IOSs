@@ -101,6 +101,7 @@ static const char *(*p_il2cpp_field_get_name)(void *field) = NULL;
 static size_t (*p_il2cpp_field_get_offset)(void *field) = NULL;
 static void *(*p_il2cpp_object_get_class)(void *obj) = NULL;
 static void *(*p_il2cpp_thread_attach)(void *domain) = NULL;
+static BOOL  (*p_il2cpp_method_is_instance)(void *method) = NULL;
 
 static BOOL g_il2cppReady = NO;
 static void *g_clsPlayer = NULL;
@@ -124,7 +125,21 @@ static int   (*fn_GetTeamIndex)(void *player) = NULL;
 static void *(*fn_GetNickName)(void *player) = NULL;
 static BOOL  (*fn_IsInVehicle)(void *player) = NULL;
 static BOOL  (*fn_IsVisible)(void *player) = NULL;
+static BOOL  (*fn_IsFiring)(void *player) = NULL;
+static BOOL  (*fn_GetIsSighting)(void *player) = NULL;
+static Quat  (*fn_GetAimRotation)(void *player) = NULL;
 static void  (*fn_SetAimRotation)(void *player, Quat q, BOOL b) = NULL;
+static void *(*fn_GetAttributes)(void *player) = NULL;
+
+static void  (*fn_AttrSetScatterRate)(void *attrs, float v) = NULL;
+static void  (*fn_AttrSetScatterRateSighting)(void *attrs, float v) = NULL;
+static void  (*fn_AttrSetStreetBoyScatter)(void *attrs, float v) = NULL;
+static void  (*fn_AttrSetFireIntervalScale)(void *attrs, float v) = NULL;
+
+static void  (*fn_SetAutoFire)(BOOL enabled) = NULL;
+static void  (*fn_EnableAutoPickup)(void) = NULL;
+static void  (*fn_SetAutoPickupSwitch)(BOOL enabled) = NULL;
+static void  (*fn_DoAutoPickUp)(void) = NULL;
 
 static void *(*fn_CameraMain)(void) = NULL;
 static void  (*fn_WorldToScreenInjected)(void *cam, Vec3 *pos, int eye, Vec3 *out) = NULL;
@@ -136,6 +151,13 @@ static void *method_ptr(void *klass, const char *name, int argsCount) {
     if (!klass || !p_il2cpp_class_get_method_from_name) return NULL;
     void *m = p_il2cpp_class_get_method_from_name(klass, name, argsCount);
     return m ? *(void **)m : NULL;
+}
+
+static void *static_method_ptr(void *klass, const char *name, int argsCount) {
+    if (!klass || !p_il2cpp_class_get_method_from_name || !p_il2cpp_method_is_instance) return NULL;
+    void *m = p_il2cpp_class_get_method_from_name(klass, name, argsCount);
+    if (!m || p_il2cpp_method_is_instance(m)) return NULL;
+    return *(void **)m;
 }
 
 static void *find_class_in_domain(const char *ns, const char *name) {
@@ -166,6 +188,7 @@ static BOOL resolve_il2cpp(void) {
     p_il2cpp_field_get_offset = dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
     p_il2cpp_object_get_class = dlsym(RTLD_DEFAULT, "il2cpp_object_get_class");
     p_il2cpp_thread_attach = dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+    p_il2cpp_method_is_instance = dlsym(RTLD_DEFAULT, "il2cpp_method_is_instance");
 
     if (!p_il2cpp_domain_get || !p_il2cpp_class_from_name || !p_il2cpp_class_get_method_from_name) {
         return NO;
@@ -177,6 +200,9 @@ static BOOL resolve_il2cpp(void) {
 
     void *clsFacade = find_class_in_domain("COW", "GameFacade");
     void *clsPlayer = find_class_in_domain("COW.GamePlay", "Player");
+    void *clsAttrs  = find_class_in_domain("COW.GamePlay", "PlayerAttributes");
+    void *clsSet    = find_class_in_domain("COW", "GameSettingData");
+    void *clsPickup = find_class_in_domain("COW", "AutoPickUpHelper");
     void *clsCam    = find_class_in_domain("UnityEngine", "Camera");
     void *clsTf     = find_class_in_domain("UnityEngine", "Transform");
     void *clsRS     = find_class_in_domain("UnityEngine", "RenderSettings");
@@ -204,7 +230,26 @@ static BOOL resolve_il2cpp(void) {
     fn_GetNickName          = method_ptr(clsPlayer, "get_NickName", 0);
     fn_IsInVehicle          = method_ptr(clsPlayer, "IsInVehicle", 0);
     fn_IsVisible            = method_ptr(clsPlayer, "IsVisible", 0);
+    fn_IsFiring             = method_ptr(clsPlayer, "IsFiring", 0);
+    fn_GetIsSighting        = method_ptr(clsPlayer, "get_IsSighting", 0);
+    fn_GetAimRotation       = method_ptr(clsPlayer, "GetAimRotation", 0);
     fn_SetAimRotation       = method_ptr(clsPlayer, "SetAimRotation", 2);
+    fn_GetAttributes        = method_ptr(clsPlayer, "get_Attributes", 0);
+
+    if (clsAttrs) {
+        fn_AttrSetScatterRate         = method_ptr(clsAttrs, "set_SkillScatterRate", 1);
+        fn_AttrSetScatterRateSighting = method_ptr(clsAttrs, "set_SkillScatterRateSighting", 1);
+        fn_AttrSetStreetBoyScatter    = method_ptr(clsAttrs, "set_SkillStreetBoyScatterMaxScale", 1);
+        fn_AttrSetFireIntervalScale   = method_ptr(clsAttrs, "set_FireIntervalScale", 1);
+    }
+    if (clsSet) {
+        fn_SetAutoFire = static_method_ptr(clsSet, "SetAutoFire", 1);
+    }
+    if (clsPickup) {
+        fn_EnableAutoPickup    = static_method_ptr(clsPickup, "EnableAutoPickupFunction", 0);
+        fn_SetAutoPickupSwitch = static_method_ptr(clsPickup, "SetAutoPickupSwitch", 1);
+        fn_DoAutoPickUp        = static_method_ptr(clsPickup, "DoAutoPickUp", 0);
+    }
 
     fn_CameraMain           = method_ptr(clsCam, "get_main", 0);
     fn_WorldToScreenInjected = method_ptr(clsCam, "WorldToScreenPoint_Injected", 3);
@@ -460,10 +505,17 @@ static void iris_antiban_init(void) {
 
 @interface IrisEspView : UIView
 @property (nonatomic, strong) CAShapeLayer *boxLayer;
+@property (nonatomic, strong) CAShapeLayer *boxInvLayer;
 @property (nonatomic, strong) CAShapeLayer *lineLayer;
 @property (nonatomic, strong) CAShapeLayer *boneLayer;
+@property (nonatomic, strong) CAShapeLayer *boneInvLayer;
+@property (nonatomic, strong) CAShapeLayer *hpBgLayer;
 @property (nonatomic, strong) CAShapeLayer *fovLayer;
 @property (nonatomic, strong) UILabel *counterLbl;
+@property (nonatomic, strong) NSMutableArray<CAShapeLayer *> *hpFillPool;
+@property (nonatomic, strong) NSMutableArray<CATextLayer *> *textPool;
+- (CAShapeLayer *)hpFillLayerAtIndex:(NSUInteger)idx;
+- (CATextLayer *)textLayerAtIndex:(NSUInteger)idx;
 @end
 
 @implementation IrisEspView
@@ -486,22 +538,68 @@ static void iris_antiban_init(void) {
         _boxLayer.lineWidth = 1.4;
         [self.layer addSublayer:_boxLayer];
 
+        _boxInvLayer = [CAShapeLayer layer];
+        _boxInvLayer.fillColor = [UIColor clearColor].CGColor;
+        _boxInvLayer.lineWidth = 1.4;
+        [self.layer addSublayer:_boxInvLayer];
+
         _boneLayer = [CAShapeLayer layer];
         _boneLayer.fillColor = [UIColor clearColor].CGColor;
         [self.layer addSublayer:_boneLayer];
+
+        _boneInvLayer = [CAShapeLayer layer];
+        _boneInvLayer.fillColor = [UIColor clearColor].CGColor;
+        [self.layer addSublayer:_boneInvLayer];
+
+        _hpBgLayer = [CAShapeLayer layer];
+        _hpBgLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.65].CGColor;
+        [self.layer addSublayer:_hpBgLayer];
 
         _fovLayer = [CAShapeLayer layer];
         _fovLayer.fillColor = [UIColor clearColor].CGColor;
         _fovLayer.lineWidth = 1.2;
         [self.layer addSublayer:_fovLayer];
 
+        _hpFillPool = [NSMutableArray arrayWithCapacity:32];
+        _textPool = [NSMutableArray arrayWithCapacity:32];
+
         _counterLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, frame.size.width, 30)];
+        _counterLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         _counterLbl.textAlignment = NSTextAlignmentCenter;
         _counterLbl.font = [UIFont boldSystemFontOfSize:22];
         _counterLbl.hidden = YES;
         [self addSubview:_counterLbl];
     }
     return self;
+}
+
+- (CAShapeLayer *)hpFillLayerAtIndex:(NSUInteger)idx {
+    while (_hpFillPool.count <= idx) {
+        CAShapeLayer *l = [CAShapeLayer layer];
+        l.hidden = YES;
+        [self.layer addSublayer:l];
+        [_hpFillPool addObject:l];
+    }
+    return _hpFillPool[idx];
+}
+
+- (CATextLayer *)textLayerAtIndex:(NSUInteger)idx {
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale <= 0) scale = 1.0;
+    while (_textPool.count <= idx) {
+        CATextLayer *t = [CATextLayer layer];
+        t.contentsScale = scale;
+        t.alignmentMode = kCAAlignmentCenter;
+        t.truncationMode = kCATruncationEnd;
+        t.shadowColor = [UIColor blackColor].CGColor;
+        t.shadowOffset = CGSizeMake(0, 1);
+        t.shadowOpacity = 0.85f;
+        t.shadowRadius = 1.0f;
+        t.hidden = YES;
+        [self.layer addSublayer:t];
+        [_textPool addObject:t];
+    }
+    return _textPool[idx];
 }
 @end
 
@@ -547,6 +645,101 @@ static Quat look_rotation(Vec3 from, Vec3 to) {
     return (Quat){ sp * cy, sy * cp, -sp * sy, cp * cy };
 }
 
+static Quat quat_slerp(Quat a, Quat b, float t) {
+    t = fmaxf(0.0f, fminf(1.0f, t));
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0f) {
+        b.x = -b.x; b.y = -b.y; b.z = -b.z; b.w = -b.w;
+        dot = -dot;
+    }
+    Quat res;
+    if (dot > 0.9995f) {
+        res.x = a.x + t * (b.x - a.x);
+        res.y = a.y + t * (b.y - a.y);
+        res.z = a.z + t * (b.z - a.z);
+        res.w = a.w + t * (b.w - a.w);
+    } else {
+        float theta0 = acosf(fmaxf(-1.0f, fminf(1.0f, dot)));
+        float theta = theta0 * t;
+        float sinTheta = sinf(theta);
+        float sinTheta0 = sinf(theta0);
+        float s0 = cosf(theta) - dot * sinTheta / sinTheta0;
+        float s1 = sinTheta / sinTheta0;
+        res.x = s0 * a.x + s1 * b.x;
+        res.y = s0 * a.y + s1 * b.y;
+        res.z = s0 * a.z + s1 * b.z;
+        res.w = s0 * a.w + s1 * b.w;
+    }
+    float norm = sqrtf(res.x*res.x + res.y*res.y + res.z*res.z + res.w*res.w);
+    if (norm > 1e-6f) {
+        res.x /= norm; res.y /= norm; res.z /= norm; res.w /= norm;
+    } else {
+        res = (Quat){0, 0, 0, 1};
+    }
+    return res;
+}
+
+static BOOL get_tf_pos(void *tf, Vec3 *out) {
+    if (!tf || !fn_TransformGetPosInjected) return NO;
+    fn_TransformGetPosInjected(tf, out);
+    return isfinite(out->x) && isfinite(out->y) && isfinite(out->z);
+}
+
+static Vec3 resolve_hitbox_pos(void *p, int32_t hitbox, void *cam, CGFloat sw, CGFloat sh, Vec3 headW, Vec3 rootW) {
+    Vec3 hipW = rootW;
+    if (fn_GetHipTF) {
+        void *hipTF = fn_GetHipTF(p);
+        if (hipTF) get_tf_pos(hipTF, &hipW);
+    }
+    switch (hitbox) {
+        case 0: return headW; // Head
+        case 1: return (Vec3){ headW.x * 0.78f + hipW.x * 0.22f, headW.y * 0.78f + hipW.y * 0.22f, headW.z * 0.78f + hipW.z * 0.22f }; // Neck
+        case 2: return hipW;  // Hips
+        case 3: return (Vec3){ (headW.x + hipW.x) * 0.5f, (headW.y + hipW.y) * 0.5f, (headW.z + hipW.z) * 0.5f }; // Spine
+        case 4: { // Nearest (Head / Hip / Root)
+            Vec3 cands[3] = { headW, hipW, rootW };
+            float best = 1e9f;
+            Vec3 chosen = headW;
+            for (int k = 0; k < 3; k++) {
+                CGPoint pt = {0};
+                if (w2s(cam, cands[k], sw, sh, &pt)) {
+                    float dx = (float)(pt.x - sw * 0.5f), dy = (float)(pt.y - sh * 0.5f);
+                    float d = dx * dx + dy * dy;
+                    if (d < best) { best = d; chosen = cands[k]; }
+                }
+            }
+            return chosen;
+        }
+        case 5: // Randomized (Head / Hip / Spine)
+        case 6: { // Cycle (Head / Hip / Spine)
+            static uint32_t s_cycle = 0;
+            uint32_t pick = (hitbox == 5) ? (uint32_t)arc4random_uniform(3) : (s_cycle++ % 3);
+            if (pick == 0) return headW;
+            if (pick == 1) return hipW;
+            return (Vec3){ (headW.x + hipW.x) * 0.5f, (headW.y + hipW.y) * 0.5f, (headW.z + hipW.z) * 0.5f };
+        }
+        case 7:  // Arm
+        case 9:  // Left arm
+        case 11: // Left forearm
+        case 13: if (fn_GetLHandTF) { Vec3 v; if (get_tf_pos(fn_GetLHandTF(p), &v)) return v; } return hipW;
+        case 10: // Right arm
+        case 12: // Right forearm
+        case 14: if (fn_GetRHandTF) { Vec3 v; if (get_tf_pos(fn_GetRHandTF(p), &v)) return v; } return hipW;
+        case 8:  // Leg
+        case 15:
+        case 17: if (fn_GetLAnkleTF) { Vec3 v; if (get_tf_pos(fn_GetLAnkleTF(p), &v)) return v; } return rootW;
+        case 16:
+        case 18: if (fn_GetRAnkleTF) { Vec3 v; if (get_tf_pos(fn_GetRAnkleTF(p), &v)) return v; } return rootW;
+        default: return rootW; // Root fallback
+    }
+}
+
+static float g_spinYaw = 0.0f;
+static BOOL g_lastNoFog = NO;
+static BOOL g_lastNoSpread = NO;
+static BOOL g_lastAutoFire = NO;
+static BOOL g_lastInstLoot = NO;
+
 @interface IrisStandaloneDriver : NSObject
 + (void)onTick:(CADisplayLink *)link;
 @end
@@ -581,8 +774,15 @@ static Quat look_rotation(Vec3 from, Vec3 to) {
     if (!resolve_il2cpp()) return;
 
     // Misc: NoFog & AspectRatio
-    if (fn_RenderSettingsSetFog && g_cfgShadow[0x5f1a50]) {
-        fn_RenderSettingsSetFog(NO);
+    BOOL noFogOn = g_cfgShadow[0x5f1a50] != 0;
+    if (fn_RenderSettingsSetFog) {
+        if (noFogOn) {
+            fn_RenderSettingsSetFog(NO);
+            g_lastNoFog = YES;
+        } else if (g_lastNoFog) {
+            fn_RenderSettingsSetFog(YES);
+            g_lastNoFog = NO;
+        }
     }
     void *cam = fn_CameraMain();
     if (!cam) return;
@@ -599,29 +799,124 @@ static Quat look_rotation(Vec3 from, Vec3 to) {
     void *players[100];
     int pCount = collect_players_from_match(match, players, 100);
 
+    // Misc: NoSpread & ShotDelay via PlayerAttributes
+    BOOL noSpreadOn = g_cfgShadow[0x5f1a51] != 0;
+    BOOL autoFireOn = g_cfgShadow[0x5f1a61] != 0;
+    if (local && fn_GetAttributes) {
+        void *attrs = fn_GetAttributes(local);
+        if (attrs && (uintptr_t)attrs > 0x100000) {
+            if (noSpreadOn) {
+                if (fn_AttrSetScatterRate) fn_AttrSetScatterRate(attrs, 0.0f);
+                if (fn_AttrSetScatterRateSighting) fn_AttrSetScatterRateSighting(attrs, 0.0f);
+                if (fn_AttrSetStreetBoyScatter) fn_AttrSetStreetBoyScatter(attrs, 0.0f);
+                g_lastNoSpread = YES;
+            } else if (g_lastNoSpread) {
+                if (fn_AttrSetScatterRate) fn_AttrSetScatterRate(attrs, 1.0f);
+                if (fn_AttrSetScatterRateSighting) fn_AttrSetScatterRateSighting(attrs, 1.0f);
+                if (fn_AttrSetStreetBoyScatter) fn_AttrSetStreetBoyScatter(attrs, 1.0f);
+                g_lastNoSpread = NO;
+            }
+            if (fn_AttrSetFireIntervalScale) {
+                if (autoFireOn) {
+                    float shotDelay = *(float *)(g_cfgShadow + 0x5f1a64);
+                    if (!isfinite(shotDelay)) shotDelay = 0.045f;
+                    float scale = 1.0f + fmaxf(0.0f, fminf(0.5f, shotDelay));
+                    fn_AttrSetFireIntervalScale(attrs, scale);
+                } else if (g_lastAutoFire) {
+                    fn_AttrSetFireIntervalScale(attrs, 1.0f);
+                }
+            }
+        }
+    }
+
+    // Misc: AutoFire toggle (GameSettingData)
+    if (fn_SetAutoFire && autoFireOn != g_lastAutoFire) {
+        fn_SetAutoFire(autoFireOn);
+    }
+    g_lastAutoFire = autoFireOn;
+
+    // Misc: InstantLoot (AutoPickUpHelper)
+    BOOL instLootOn = g_cfgShadow[0x5f1a52] != 0;
+    if (instLootOn != g_lastInstLoot) {
+        g_lastInstLoot = instLootOn;
+        if (instLootOn && fn_EnableAutoPickup) fn_EnableAutoPickup();
+        if (fn_SetAutoPickupSwitch) fn_SetAutoPickupSwitch(instLootOn);
+    }
+    if (instLootOn && fn_DoAutoPickUp) {
+        fn_DoAutoPickUp();
+    }
+
     BOOL espOn = g_cfgShadow[0x5f19a8] != 0;
+    BOOL espBox = g_cfgShadow[0x5f19aa] != 0;
+    BOOL espLine = g_cfgShadow[0x5f19a9] != 0;
+    BOOL espNick = g_cfgShadow[0x5f19ab] != 0;
+    BOOL espHealth = g_cfgShadow[0x5f19ac] != 0;
+    BOOL espDist = g_cfgShadow[0x5f19ad] != 0;
+    BOOL espBone = g_cfgShadow[0x5f19ae] != 0;
+
+    float *tc = (float *)(g_cfgShadow + 0x5f1a28);
+    UIColor *textColor = [UIColor colorWithRed:isfinite(tc[0]) ? fmaxf(0, fminf(1, tc[0])) : 1.0f
+                                         green:isfinite(tc[1]) ? fmaxf(0, fminf(1, tc[1])) : 1.0f
+                                          blue:isfinite(tc[2]) ? fmaxf(0, fminf(1, tc[2])) : 1.0f
+                                         alpha:isfinite(tc[3]) ? fmaxf(0, fminf(1, tc[3])) : 1.0f];
+    float textSize = *(float *)(g_cfgShadow + 0x5f1a38);
+    if (!isfinite(textSize) || textSize < 8.0f) textSize = 12.0f;
+    if (textSize > 32.0f) textSize = 32.0f;
+
     BOOL aimOn = g_cfgShadow[0x5f15d8] != 0;
     int32_t wIdx = *(int32_t *)(g_cfgShadow + 0x5f15e0);
     if (wIdx < 0 || wIdx > 9) wIdx = 0;
     uintptr_t slot = 0x5f15e8 + (uintptr_t)wIdx * 0x3c;
     if (wIdx > 0 && g_cfgShadow[slot + 0x00] == 0) slot = 0x5f15e8;
 
-    UIBezierPath *boxPath  = [UIBezierPath bezierPath];
-    UIBezierPath *linePath = [UIBezierPath bezierPath];
-    UIBezierPath *bonePath = [UIBezierPath bezierPath];
+    int32_t hitboxIdx = *(int32_t *)(g_cfgShadow + slot + 0x20);
+    int32_t priorityIdx = *(int32_t *)(g_cfgShadow + slot + 0x24);
+    int32_t triggerOn = *(int32_t *)(g_cfgShadow + slot + 0x28);
+    float aimFov = *(float *)(g_cfgShadow + slot + 0x2c);
+    float aimMaxDist = *(float *)(g_cfgShadow + slot + 0x30);
+    float aimSmooth = *(float *)(g_cfgShadow + slot + 0x34);
+    if (!isfinite(aimFov)) aimFov = 160.0f;
+    if (!isfinite(aimMaxDist)) aimMaxDist = 120.0f;
+    if (!isfinite(aimSmooth)) aimSmooth = 0.5f;
+    aimSmooth = fmaxf(0.0f, fminf(1.0f, aimSmooth));
+
+    BOOL triggerActive = YES;
+    if (aimOn && g_cfgShadow[slot + 0x01] && local) {
+        if (triggerOn == 1) {
+            triggerActive = fn_IsFiring ? fn_IsFiring(local) : YES;
+        } else if (triggerOn == 2) {
+            triggerActive = fn_GetIsSighting ? fn_GetIsSighting(local) : YES;
+        } else if (triggerOn == 3) {
+            BOOL firing = fn_IsFiring ? fn_IsFiring(local) : NO;
+            BOOL sighting = fn_GetIsSighting ? fn_GetIsSighting(local) : NO;
+            triggerActive = (fn_IsFiring || fn_GetIsSighting) ? (firing || sighting) : YES;
+        }
+    }
+
+    UIBezierPath *boxPath     = [UIBezierPath bezierPath];
+    UIBezierPath *boxInvPath  = [UIBezierPath bezierPath];
+    UIBezierPath *linePath    = [UIBezierPath bezierPath];
+    UIBezierPath *bonePath    = [UIBezierPath bezierPath];
+    UIBezierPath *boneInvPath = [UIBezierPath bezierPath];
+    UIBezierPath *hpBgPath    = [UIBezierPath bezierPath];
 
     int nearby = 0;
+    NSUInteger usedHpLayers = 0;
+    NSUInteger usedTextLayers = 0;
+
     void *bestTarget = NULL;
     Vec3 bestBonePos = {0, 0, 0};
     float bestScore = 1e9f;
-    float aimFov = *(float *)(g_cfgShadow + slot + 0x2c);
-    float aimMaxDist = *(float *)(g_cfgShadow + slot + 0x30);
 
     Vec3 camPos = {0, 0, 0};
-    if (local && fn_RootTF) {
-        void *ltf = fn_RootTF(local);
-        if (ltf) fn_TransformGetPosInjected(ltf, &camPos);
+    if (local) {
+        void *ltf = fn_GetHeadTF ? fn_GetHeadTF(local) : NULL;
+        if (!ltf && fn_RootTF) ltf = fn_RootTF(local);
+        if (ltf) get_tf_pos(ltf, &camPos);
     }
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
 
     for (int i = 0; i < pCount; i++) {
         void *p = players[i];
@@ -635,8 +930,7 @@ static Quat look_rotation(Vec3 from, Vec3 to) {
         if (!headTF || !rootTF) continue;
 
         Vec3 headW = {0}, rootW = {0};
-        fn_TransformGetPosInjected(headTF, &headW);
-        fn_TransformGetPosInjected(rootTF, &rootW);
+        if (!get_tf_pos(headTF, &headW) || !get_tf_pos(rootTF, &rootW)) continue;
 
         CGPoint headS = {0}, rootS = {0};
         if (!w2s(cam, headW, sw, sh, &headS) || !w2s(cam, rootW, sw, sh, &rootS)) continue;
@@ -644,42 +938,114 @@ static Quat look_rotation(Vec3 from, Vec3 to) {
         nearby++;
         float dx = rootW.x - camPos.x, dy = rootW.y - camPos.y, dz = rootW.z - camPos.z;
         float dist = sqrtf(dx*dx + dy*dy + dz*dz);
+        float curHP = fn_GetCurHP ? fn_GetCurHP(p) : 200.0f;
+        float maxHP = fn_GetMaxHP ? fn_GetMaxHP(p) : 200.0f;
+        if (!isfinite(curHP) || curHP < 0.0f) curHP = 0.0f;
+        if (!isfinite(maxHP) || maxHP <= 0.0f) maxHP = 200.0f;
 
         if (espOn) {
+            BOOL isVis = (!fn_IsVisible || fn_IsVisible(p));
             float bh = fabsf((float)(rootS.y - headS.y)) * 1.15f;
+            if (bh < 8.0f) bh = 8.0f;
             float bw = bh * 0.52f;
-            if (g_cfgShadow[0x5f19aa]) {
-                [boxPath appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(headS.x - bw * 0.5f, headS.y - bh * 0.1f, bw, bh)]];
+            float boxX = (float)headS.x - bw * 0.5f;
+            float boxY = (float)headS.y - bh * 0.1f;
+
+            if (espBox) {
+                UIBezierPath *targetBoxPath = isVis ? boxPath : boxInvPath;
+                [targetBoxPath appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(boxX, boxY, bw, bh)]];
             }
-            if (g_cfgShadow[0x5f19a9]) {
+            if (espLine) {
                 [linePath moveToPoint:CGPointMake(sw * 0.5f, 0)];
                 [linePath addLineToPoint:headS];
             }
-            if (g_cfgShadow[0x5f19ae] && fn_GetHipTF) {
+            if (espBone && fn_GetHipTF) {
                 void *hipTF = fn_GetHipTF(p);
-                if (hipTF) {
-                    Vec3 hipW = {0};
-                    fn_TransformGetPosInjected(hipTF, &hipW);
-                    CGPoint hipS = {0};
-                    if (w2s(cam, hipW, sw, sh, &hipS)) {
-                        [bonePath moveToPoint:headS];
-                        [bonePath addLineToPoint:hipS];
+                Vec3 hipW = {0};
+                CGPoint hipS = {0};
+                if (hipTF && get_tf_pos(hipTF, &hipW) && w2s(cam, hipW, sw, sh, &hipS)) {
+                    UIBezierPath *targetBonePath = isVis ? bonePath : boneInvPath;
+                    [targetBonePath moveToPoint:headS];
+                    [targetBonePath addLineToPoint:hipS];
+                    void *limbTFs[4] = {
+                        fn_GetLHandTF ? fn_GetLHandTF(p) : NULL,
+                        fn_GetRHandTF ? fn_GetRHandTF(p) : NULL,
+                        fn_GetLAnkleTF ? fn_GetLAnkleTF(p) : NULL,
+                        fn_GetRAnkleTF ? fn_GetRAnkleTF(p) : NULL
+                    };
+                    for (int l = 0; l < 4; l++) {
+                        Vec3 lw = {0};
+                        CGPoint ls = {0};
+                        if (limbTFs[l] && get_tf_pos(limbTFs[l], &lw) && w2s(cam, lw, sw, sh, &ls)) {
+                            [targetBonePath moveToPoint:hipS];
+                            [targetBonePath addLineToPoint:ls];
+                        }
                     }
                 }
             }
-        }
+            if (espHealth) {
+                float hpRatio = fmaxf(0.0f, fminf(1.0f, curHP / maxHP));
+                float barX = boxX - 5.5f;
+                float barW = 3.0f;
+                [hpBgPath appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(barX - 0.5f, boxY - 0.5f, barW + 1.0f, bh + 1.0f)]];
 
-        if (aimOn && g_cfgShadow[slot + 0x01] && dist <= aimMaxDist) {
-            if (g_cfgShadow[slot + 0x1c] && fn_IsVisible && !fn_IsVisible(p)) continue;
-            if (g_cfgShadow[slot + 0x1e] && fn_IsInVehicle && fn_IsInVehicle(p)) continue;
-            float cx = (float)(headS.x - sw * 0.5f), cy = (float)(headS.y - sh * 0.5f);
-            float fovDist = sqrtf(cx*cx + cy*cy);
-            if (fovDist <= aimFov && fovDist < bestScore) {
-                bestScore = fovDist;
-                bestTarget = p;
-                bestBonePos = headW;
+                float fillH = bh * hpRatio;
+                CAShapeLayer *hpLayer = [g_espView hpFillLayerAtIndex:usedHpLayers++];
+                hpLayer.hidden = NO;
+                hpLayer.fillColor = [UIColor colorWithRed:(1.0f - hpRatio) green:hpRatio blue:0.1f alpha:1.0f].CGColor;
+                hpLayer.path = [UIBezierPath bezierPathWithRect:CGRectMake(barX, boxY + (bh - fillH), barW, fillH)].CGPath;
+            }
+            if (espNick || espDist) {
+                NSString *nick = (espNick && fn_GetNickName) ? il2cpp_str_to_ns(fn_GetNickName(p)) : @"";
+                NSString *labelStr = nil;
+                if (espNick && espDist) {
+                    labelStr = (nick.length > 0) ? [NSString stringWithFormat:@"%@  %.0fm", nick, dist] : [NSString stringWithFormat:@"%.0fm", dist];
+                } else if (espNick) {
+                    labelStr = (nick.length > 0) ? nick : @"Enemy";
+                } else {
+                    labelStr = [NSString stringWithFormat:@"%.0fm", dist];
+                }
+
+                CATextLayer *tl = [g_espView textLayerAtIndex:usedTextLayers++];
+                tl.hidden = NO;
+                tl.string = labelStr;
+                tl.fontSize = textSize;
+                tl.foregroundColor = textColor.CGColor;
+                CGFloat lblW = 180.0;
+                CGFloat lblH = textSize + 6.0;
+                tl.frame = CGRectMake(headS.x - lblW * 0.5, boxY - lblH - 2.0, lblW, lblH);
             }
         }
+
+        if (aimOn && g_cfgShadow[slot + 0x01] && triggerActive && dist <= aimMaxDist) {
+            if (g_cfgShadow[slot + 0x1c] && fn_IsVisible && !fn_IsVisible(p)) continue;
+            if (g_cfgShadow[slot + 0x1e] && fn_IsInVehicle && fn_IsInVehicle(p)) continue;
+
+            Vec3 targetW = resolve_hitbox_pos(p, hitboxIdx, cam, sw, sh, headW, rootW);
+            CGPoint targetS = {0};
+            if (!w2s(cam, targetW, sw, sh, &targetS)) continue;
+
+            float cx = (float)(targetS.x - sw * 0.5f), cy = (float)(targetS.y - sh * 0.5f);
+            float fovDist = sqrtf(cx*cx + cy*cy);
+            if (fovDist > aimFov) continue;
+
+            float score = fovDist;
+            if (priorityIdx == 0) score = dist;
+            else if (priorityIdx == 2) score = curHP;
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestTarget = p;
+                bestBonePos = targetW;
+            }
+        }
+    }
+
+    for (NSUInteger idx = usedHpLayers; idx < g_espView.hpFillPool.count; idx++) {
+        g_espView.hpFillPool[idx].hidden = YES;
+    }
+    for (NSUInteger idx = usedTextLayers; idx < g_espView.textPool.count; idx++) {
+        g_espView.textPool[idx].hidden = YES;
     }
 
     if (espOn) {
@@ -691,10 +1057,22 @@ static Quat look_rotation(Vec3 from, Vec3 to) {
         g_espView.boxLayer.strokeColor = [UIColor colorWithRed:bc[0] green:bc[1] blue:bc[2] alpha:bc[3]].CGColor;
         g_espView.boxLayer.path = boxPath.CGPath;
 
+        float *bic = (float *)(g_cfgShadow + 0x5f19e4);
+        g_espView.boxInvLayer.strokeColor = [UIColor colorWithRed:bic[0] green:bic[1] blue:bic[2] alpha:bic[3]].CGColor;
+        g_espView.boxInvLayer.path = boxInvPath.CGPath;
+
+        float boneThick = *(float *)(g_cfgShadow + 0x5f19b0);
         float *sc = (float *)(g_cfgShadow + 0x5f19f4);
         g_espView.boneLayer.strokeColor = [UIColor colorWithRed:sc[0] green:sc[1] blue:sc[2] alpha:sc[3]].CGColor;
-        g_espView.boneLayer.lineWidth = *(float *)(g_cfgShadow + 0x5f19b0);
+        g_espView.boneLayer.lineWidth = boneThick;
         g_espView.boneLayer.path = bonePath.CGPath;
+
+        float *sic = (float *)(g_cfgShadow + 0x5f1a04);
+        g_espView.boneInvLayer.strokeColor = [UIColor colorWithRed:sic[0] green:sic[1] blue:sic[2] alpha:sic[3]].CGColor;
+        g_espView.boneInvLayer.lineWidth = boneThick;
+        g_espView.boneInvLayer.path = boneInvPath.CGPath;
+
+        g_espView.hpBgLayer.path = espHealth ? hpBgPath.CGPath : NULL;
 
         if (g_cfgShadow[0x5f19af] && nearby > 0) {
             float *cc = (float *)(g_cfgShadow + 0x5f1a14);
@@ -708,7 +1086,10 @@ static Quat look_rotation(Vec3 from, Vec3 to) {
     } else {
         g_espView.lineLayer.path = NULL;
         g_espView.boxLayer.path = NULL;
+        g_espView.boxInvLayer.path = NULL;
         g_espView.boneLayer.path = NULL;
+        g_espView.boneInvLayer.path = NULL;
+        g_espView.hpBgLayer.path = NULL;
         g_espView.counterLbl.hidden = YES;
     }
 
@@ -720,9 +1101,27 @@ static Quat look_rotation(Vec3 from, Vec3 to) {
         g_espView.fovLayer.path = NULL;
     }
 
+    [CATransaction commit];
+
     if (bestTarget && local && fn_SetAimRotation) {
-        Quat q = look_rotation(camPos, bestBonePos);
-        fn_SetAimRotation(local, q, YES);
+        Quat targetQ = look_rotation(camPos, bestBonePos);
+        if (aimSmooth > 0.001f) {
+            if (aimSmooth < 0.99f && fn_GetAimRotation) {
+                Quat curQ = fn_GetAimRotation(local);
+                targetQ = quat_slerp(curQ, targetQ, aimSmooth);
+            }
+            fn_SetAimRotation(local, targetQ, YES);
+        }
+    } else if (g_cfgShadow[0x5f1a58] && local && fn_SetAimRotation) {
+        // Spinbot (0x5f1a58 + SpinSpeed 0x5f1a5c in deg/s)
+        float spinSpeed = *(float *)(g_cfgShadow + 0x5f1a5c);
+        if (!isfinite(spinSpeed)) spinSpeed = 720.0f;
+        spinSpeed = fmaxf(180.0f, fminf(2160.0f, spinSpeed));
+        float dt = (float)(link.targetTimestamp - link.timestamp);
+        if (!isfinite(dt) || dt <= 0.0f || dt > 0.1f) dt = 1.0f / 60.0f;
+        g_spinYaw = fmodf(g_spinYaw + spinSpeed * (float)(M_PI / 180.0) * dt, (float)(2.0 * M_PI));
+        Quat spinQ = { 0.0f, sinf(g_spinYaw * 0.5f), 0.0f, cosf(g_spinYaw * 0.5f) };
+        fn_SetAimRotation(local, spinQ, YES);
     }
 }
 @end
