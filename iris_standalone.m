@@ -178,20 +178,35 @@ static void *find_class_in_domain(const char *ns, const char *name) {
     return NULL;
 }
 
+static void *uf_dlsym(void *ufHandle, const char *sym) {
+    void *p = ufHandle ? dlsym(ufHandle, sym) : NULL;
+    return p ? p : dlsym(RTLD_DEFAULT, sym);
+}
+
 static BOOL resolve_il2cpp(void) {
     if (g_il2cppReady) return YES;
 
-    p_il2cpp_domain_get = dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
-    p_il2cpp_domain_get_assemblies = dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
-    p_il2cpp_assembly_get_image = dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
-    p_il2cpp_class_from_name = dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
-    p_il2cpp_class_get_method_from_name = dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
-    p_il2cpp_class_get_fields = dlsym(RTLD_DEFAULT, "il2cpp_class_get_fields");
-    p_il2cpp_field_get_name = dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
-    p_il2cpp_field_get_offset = dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
-    p_il2cpp_object_get_class = dlsym(RTLD_DEFAULT, "il2cpp_object_get_class");
-    p_il2cpp_thread_attach = dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
-    p_il2cpp_method_is_instance = dlsym(RTLD_DEFAULT, "il2cpp_method_is_instance");
+    void *ufHandle = NULL;
+    uint32_t icnt = _dyld_image_count();
+    for (uint32_t i = 0; i < icnt; i++) {
+        const char *iname = _dyld_get_image_name(i);
+        if (iname && strstr(iname, "UnityFramework")) {
+            ufHandle = dlopen(iname, RTLD_NOLOAD);
+            break;
+        }
+    }
+
+    p_il2cpp_domain_get = uf_dlsym(ufHandle, "il2cpp_domain_get");
+    p_il2cpp_domain_get_assemblies = uf_dlsym(ufHandle, "il2cpp_domain_get_assemblies");
+    p_il2cpp_assembly_get_image = uf_dlsym(ufHandle, "il2cpp_assembly_get_image");
+    p_il2cpp_class_from_name = uf_dlsym(ufHandle, "il2cpp_class_from_name");
+    p_il2cpp_class_get_method_from_name = uf_dlsym(ufHandle, "il2cpp_class_get_method_from_name");
+    p_il2cpp_class_get_fields = uf_dlsym(ufHandle, "il2cpp_class_get_fields");
+    p_il2cpp_field_get_name = uf_dlsym(ufHandle, "il2cpp_field_get_name");
+    p_il2cpp_field_get_offset = uf_dlsym(ufHandle, "il2cpp_field_get_offset");
+    p_il2cpp_object_get_class = uf_dlsym(ufHandle, "il2cpp_object_get_class");
+    p_il2cpp_thread_attach = uf_dlsym(ufHandle, "il2cpp_thread_attach");
+    p_il2cpp_method_is_instance = uf_dlsym(ufHandle, "il2cpp_method_is_instance");
 
     if (!p_il2cpp_domain_get || !p_il2cpp_class_from_name || !p_il2cpp_class_get_method_from_name) {
         return NO;
@@ -228,7 +243,7 @@ static BOOL resolve_il2cpp(void) {
     fn_GetMaxHP             = method_ptr(clsPlayer, "get_MaxHP", 0);
     fn_GetIsDieing          = method_ptr(clsPlayer, "get_IsDieing", 0);
     fn_IsLocalPlayer        = method_ptr(clsPlayer, "IsLocalPlayer", 0);
-    fn_IsLocalTeammate      = method_ptr(clsPlayer, "IsLocalTeammate", 0);
+    fn_IsLocalTeammate      = NULL;
     fn_GetTeamIndex         = method_ptr(clsPlayer, "get_TeamIndex", 0);
     fn_GetNickName          = method_ptr(clsPlayer, "get_NickName", 0);
     fn_IsInVehicle          = method_ptr(clsPlayer, "IsInVehicle", 0);
@@ -257,7 +272,7 @@ static BOOL resolve_il2cpp(void) {
     fn_CameraMain           = method_ptr(clsCam, "get_main", 0);
     fn_WorldToScreenInjected = method_ptr(clsCam, "WorldToScreenPoint_Injected", 3);
     fn_CameraSetAspect      = method_ptr(clsCam, "set_aspect", 1);
-    fn_TransformGetPosInjected = method_ptr(clsTf, "get_position_Injected", 2);
+    fn_TransformGetPosInjected = method_ptr(clsTf, "get_position_Injected", 1);
     fn_RenderSettingsSetFog = clsRS ? method_ptr(clsRS, "set_fog", 1) : NULL;
 
     g_il2cppReady = (fn_CurrentMatch && fn_CameraMain && fn_WorldToScreenInjected && fn_TransformGetPosInjected);
@@ -272,56 +287,75 @@ static NSString *il2cpp_str_to_ns(void *strObj) {
     return [[NSString alloc] initWithCharacters:chars length:(NSUInteger)len];
 }
 
-// Finds Dictionary<uint, Player> or List<Player> on Match dynamically
+// Finds Dictionary<TKey, Player> (stride 0x18/0x20) or List<Player> on Match dynamically
 static size_t g_playersFieldOff = 0;
-static BOOL g_playersFieldChecked = NO;
+static int g_playersKind = 0; // 1=Dict(0x18), 2=Dict(0x20), 3=List
 
-static int collect_players_from_match(void *match, void **outPlayers, int maxPlayers) {
-    if (!match || !p_il2cpp_object_get_class || !p_il2cpp_class_get_fields) return 0;
-    if (!g_playersFieldChecked) {
-        g_playersFieldChecked = YES;
-        void *mCls = p_il2cpp_object_get_class(match);
-        void *iter = NULL;
-        void *f = NULL;
-        while ((f = p_il2cpp_class_get_fields(mCls, &iter)) != NULL) {
-            const char *fn = p_il2cpp_field_get_name(f);
-            if (fn && (strstr(fn, "Player") || strstr(fn, "player") || strstr(fn, "Dict") || strstr(fn, "Entities"))) {
-                size_t off = p_il2cpp_field_get_offset(f);
-                void *val = *(void **)((uint8_t *)match + off);
-                if (val && (uintptr_t)val > 0x100000) {
-                    // Check Dictionary entries array at +0x18 (64-bit IL2CPP)
-                    void *entries = *(void **)((uint8_t *)val + 0x18);
-                    int32_t cnt = *(int32_t *)((uint8_t *)val + 0x20);
-                    if (entries && cnt > 0 && cnt < 200) {
-                        g_playersFieldOff = off;
-                        break;
-                    }
+static int try_read_players(void *val, int kind, void **outPlayers, int maxPlayers) {
+    if (!val || (uintptr_t)val <= 0x100000) return 0;
+    if (kind == 1 || kind == 2) {
+        size_t stride = (kind == 1) ? 0x18 : 0x20;
+        size_t valOff = (kind == 1) ? 0x10 : 0x18;
+        void *entries = *(void **)((uint8_t *)val + 0x18);
+        int32_t cnt = *(int32_t *)((uint8_t *)val + 0x20);
+        if (!entries || (uintptr_t)entries <= 0x100000 || cnt <= 0 || cnt > 200) return 0;
+        int32_t arrLen = *(int32_t *)((uint8_t *)entries + 0x18);
+        if (arrLen <= 0 || arrLen > 256) return 0;
+        uint8_t *base = (uint8_t *)entries + 0x20;
+        int n = 0;
+        for (int i = 0; i < arrLen && n < maxPlayers; i++) {
+            int32_t hash = *(int32_t *)(base + i * stride);
+            if (hash >= 0) {
+                void *p = *(void **)(base + i * stride + valOff);
+                if (p && (uintptr_t)p > 0x100000 && p_il2cpp_object_get_class(p) == g_clsPlayer) {
+                    outPlayers[n++] = p;
                 }
             }
         }
-    }
-    if (!g_playersFieldOff) return 0;
-    void *dict = *(void **)((uint8_t *)match + g_playersFieldOff);
-    if (!dict) return 0;
-    void *entries = *(void **)((uint8_t *)dict + 0x18);
-    int32_t count = *(int32_t *)((uint8_t *)dict + 0x20);
-    if (!entries || count <= 0) return 0;
-    int32_t arrLen = *(int32_t *)((uint8_t *)entries + 0x18);
-    if (arrLen <= 0 || arrLen > 256) return 0;
-
-    int n = 0;
-    // Standard IL2CPP Dictionary<TKey, TValue>.Entry stride = 0x18 (hashCode:4, next:4, key:8, value:8) or 0x18 bytes from +0x20
-    uint8_t *base = (uint8_t *)entries + 0x20;
-    for (int i = 0; i < arrLen && n < maxPlayers; i++) {
-        int32_t hash = *(int32_t *)(base + i * 0x18);
-        if (hash >= 0) {
-            void *p = *(void **)(base + i * 0x18 + 0x10);
+        return n;
+    } else if (kind == 3) {
+        void *items = *(void **)((uint8_t *)val + 0x10);
+        int32_t sz = *(int32_t *)((uint8_t *)val + 0x18);
+        if (!items || (uintptr_t)items <= 0x100000 || sz <= 0 || sz > 200) return 0;
+        int32_t arrLen = *(int32_t *)((uint8_t *)items + 0x18);
+        if (arrLen <= 0 || arrLen > 256 || sz > arrLen) return 0;
+        void **elems = (void **)((uint8_t *)items + 0x20);
+        int n = 0;
+        for (int i = 0; i < sz && n < maxPlayers; i++) {
+            void *p = elems[i];
             if (p && (uintptr_t)p > 0x100000 && p_il2cpp_object_get_class(p) == g_clsPlayer) {
                 outPlayers[n++] = p;
             }
         }
+        return n;
     }
-    return n;
+    return 0;
+}
+
+static int collect_players_from_match(void *match, void **outPlayers, int maxPlayers) {
+    if (!match || !p_il2cpp_object_get_class || !p_il2cpp_class_get_fields) return 0;
+    if (g_playersFieldOff && g_playersKind) {
+        void *val = *(void **)((uint8_t *)match + g_playersFieldOff);
+        return try_read_players(val, g_playersKind, outPlayers, maxPlayers);
+    }
+    void *mCls = p_il2cpp_object_get_class(match);
+    void *iter = NULL;
+    void *f = NULL;
+    while ((f = p_il2cpp_class_get_fields(mCls, &iter)) != NULL) {
+        size_t off = p_il2cpp_field_get_offset(f);
+        if (off < 0x10 || off > 0x1000) continue;
+        void *val = *(void **)((uint8_t *)match + off);
+        if (!val || (uintptr_t)val <= 0x100000) continue;
+        for (int kind = 1; kind <= 3; kind++) {
+            int n = try_read_players(val, kind, outPlayers, maxPlayers);
+            if (n > 0) {
+                g_playersFieldOff = off;
+                g_playersKind = kind;
+                return n;
+            }
+        }
+    }
+    return 0;
 }
 
 #pragma mark - Anti-Ban Layer (Standalone Mach-O GOT Rebinding + ObjC Swizzle)
@@ -1207,11 +1241,12 @@ static BOOL g_lastInstLoot = NO;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
 
+    int localTeam = (local && fn_GetTeamIndex) ? fn_GetTeamIndex(local) : -1;
     for (int i = 0; i < pCount; i++) {
         void *p = players[i];
         if (!p || p == local) continue;
         if (fn_IsLocalPlayer && fn_IsLocalPlayer(p)) continue;
-        if (fn_IsLocalTeammate && fn_IsLocalTeammate(p)) continue;
+        if (localTeam >= 0 && fn_GetTeamIndex && fn_GetTeamIndex(p) == localTeam) continue;
         if (fn_GetIsDieing && fn_GetIsDieing(p)) continue;
 
         void *headTF = fn_GetHeadTF ? fn_GetHeadTF(p) : NULL;
