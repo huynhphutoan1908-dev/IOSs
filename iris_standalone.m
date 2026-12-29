@@ -120,6 +120,8 @@ static void *g_camSysType = NULL;
 static void *g_mFindObjectsOfType = NULL;
 static void *(*fn_CurrentMatch)(void) = NULL;
 static void *(*fn_CurrentLocalPlayer)(void) = NULL;
+static void *(*fn_GetLocalPlayerOrObServer)(void) = NULL;
+static BOOL  (*fn_FacadeIsLocalTeammate)(void *player) = NULL;
 
 static void *(*fn_GetHeadTF)(void *player) = NULL;
 static void *(*fn_GetHipTF)(void *player) = NULL;
@@ -199,6 +201,18 @@ static void *uf_dlsym(void *ufHandle, const char *sym) {
     return p ? p : dlsym(RTLD_DEFAULT, sym);
 }
 
+static void (*orig_MJG_LateUpdate)(void *self, void *methodInfo) = NULL;
+static _Atomic BOOL g_hookAimPending = NO;
+static void * volatile g_hookAimLocal = NULL;
+static Quat g_hookAimQuat = {0, 0, 0, 1};
+
+static void hook_MJG_LateUpdate(void *self, void *methodInfo) {
+    if (orig_MJG_LateUpdate) orig_MJG_LateUpdate(self, methodInfo);
+    if (__atomic_load_n(&g_hookAimPending, __ATOMIC_ACQUIRE) && g_hookAimLocal && fn_SetAimRotation) {
+        fn_SetAimRotation(g_hookAimLocal, g_hookAimQuat, NO);
+    }
+}
+
 static BOOL resolve_il2cpp(void) {
     if (g_il2cppReady) return YES;
 
@@ -267,6 +281,17 @@ static BOOL resolve_il2cpp(void) {
 
     fn_CurrentMatch         = method_ptr(clsFacade, "CurrentMatch", 0);
     fn_CurrentLocalPlayer   = method_ptr(clsFacade, "CurrentLocalPlayer", 0);
+    fn_GetLocalPlayerOrObServer = method_ptr(clsFacade, "GetLocalPlayerOrObServer", 0);
+    fn_FacadeIsLocalTeammate = static_method_ptr(clsFacade, "IsLocalTeammate", 1);
+
+    void *clsMJG = find_class_in_domain("COW.GamePlay", "MJGFIIOFACL");
+    if (clsMJG && !orig_MJG_LateUpdate && p_il2cpp_class_get_method_from_name) {
+        void *mLate = p_il2cpp_class_get_method_from_name(clsMJG, "LateUpdate", 0);
+        if (mLate && *(void **)mLate && *(void **)mLate != (void *)hook_MJG_LateUpdate) {
+            orig_MJG_LateUpdate = (void (*)(void *, void *))(*(void **)mLate);
+            *(void **)mLate = (void *)hook_MJG_LateUpdate;
+        }
+    }
 
     fn_GetHeadTF            = method_ptr(clsPlayer, "GetHeadTF", 0);
     fn_GetHipTF             = method_ptr(clsPlayer, "GetHipTF", 0);
@@ -367,20 +392,58 @@ static int collect_players_from_list(void *listObj, void **outPlayers, int maxPl
     return n;
 }
 
+static int collect_players_from_dict(void *dictObj, void **outPlayers, int maxPlayers) {
+    if (!is_valid_ptr(dictObj)) return 0;
+    void *entries = *(void **)((uint8_t *)dictObj + 0x18);
+    int32_t count = *(int32_t *)((uint8_t *)dictObj + 0x20);
+    if (!is_valid_ptr(entries) || count <= 0 || count > 512) return 0;
+    int32_t maxLen = *(int32_t *)((uint8_t *)entries + 0x18);
+    if (maxLen <= 0 || maxLen > 512) return 0;
+    if (count > maxLen) count = maxLen;
+    uint8_t *base = (uint8_t *)entries + 0x20;
+    int n = 0;
+    for (int i = 0; i < count && n < maxPlayers; i++) {
+        uint8_t *ent = base + (size_t)i * 0x18;
+        int32_t hashCode = *(int32_t *)(ent + 0x00);
+        if (hashCode < 0) continue;
+        void *p = *(void **)(ent + 0x10);
+        if (!is_player_instance(p)) continue;
+        BOOL dup = NO;
+        for (int j = 0; j < n; j++) {
+            if (outPlayers[j] == p) { dup = YES; break; }
+        }
+        if (!dup) outPlayers[n++] = p;
+    }
+    return n;
+}
+
 static int collect_players_safe(void *match, void **outPlayers, int maxPlayers, BOOL allowFallback) {
     int n = 0;
-    if (is_valid_ptr(match) && g_clsPlayerMgr && fn_GetMergedPlayers && p_il2cpp_object_get_class) {
+    if (is_valid_ptr(match) && g_clsPlayerMgr && p_il2cpp_object_get_class) {
         for (uintptr_t off = 0x10; off <= 0x200; off += 8) {
             void *cand = *(void **)((uint8_t *)match + off);
             if (!is_valid_ptr(cand)) continue;
             if (p_il2cpp_object_get_class(cand) == g_clsPlayerMgr) {
-                void *listObj = fn_GetMergedPlayers(cand);
-                n = collect_players_from_list(listObj, outPlayers, maxPlayers);
+                void *d1 = *(void **)((uint8_t *)cand + 0x128);
+                void *d2 = *(void **)((uint8_t *)cand + 0x140);
+                int n1 = collect_players_from_dict(d1, outPlayers, maxPlayers);
+                n = n1;
+                if (n < maxPlayers) {
+                    void *tmp[100];
+                    int n2 = collect_players_from_dict(d2, tmp, 100);
+                    for (int i = 0; i < n2 && n < maxPlayers; i++) {
+                        BOOL dup = NO;
+                        for (int j = 0; j < n; j++) {
+                            if (outPlayers[j] == tmp[i]) { dup = YES; break; }
+                        }
+                        if (!dup) outPlayers[n++] = tmp[i];
+                    }
+                }
                 break;
             }
         }
     }
-    if (!allowFallback || !g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return n;
+    if (n > 0 || !allowFallback || !g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return n;
     void *args[1] = { g_playerSysType };
     void *exc = NULL;
     void *arr = p_il2cpp_runtime_invoke(g_mFindObjectsOfType, NULL, args, &exc);
@@ -924,6 +987,9 @@ static void iris_antiban_init(void) {
 @property (nonatomic, strong) CAShapeLayer *boneLayer;
 @property (nonatomic, strong) CAShapeLayer *boneInvLayer;
 @property (nonatomic, strong) CAShapeLayer *hpBgLayer;
+@property (nonatomic, strong) CAShapeLayer *hpGreenLayer;
+@property (nonatomic, strong) CAShapeLayer *hpYellowLayer;
+@property (nonatomic, strong) CAShapeLayer *hpRedLayer;
 @property (nonatomic, strong) CAShapeLayer *fovLayer;
 @property (nonatomic, strong) UILabel *counterLbl;
 @property (nonatomic, strong) NSMutableArray<CAShapeLayer *> *hpFillPool;
@@ -967,7 +1033,24 @@ static void iris_antiban_init(void) {
 
         _hpBgLayer = [CAShapeLayer layer];
         _hpBgLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.65].CGColor;
+        _hpBgLayer.actions = @{@"path": [NSNull null], @"hidden": [NSNull null]};
         [self.layer addSublayer:_hpBgLayer];
+
+        NSDictionary *noAnim = @{@"path": [NSNull null], @"hidden": [NSNull null]};
+        _hpGreenLayer = [CAShapeLayer layer];
+        _hpGreenLayer.fillColor = [UIColor colorWithRed:0.15f green:0.92f blue:0.28f alpha:1.0f].CGColor;
+        _hpGreenLayer.actions = noAnim;
+        [self.layer addSublayer:_hpGreenLayer];
+
+        _hpYellowLayer = [CAShapeLayer layer];
+        _hpYellowLayer.fillColor = [UIColor colorWithRed:0.98f green:0.80f blue:0.12f alpha:1.0f].CGColor;
+        _hpYellowLayer.actions = noAnim;
+        [self.layer addSublayer:_hpYellowLayer];
+
+        _hpRedLayer = [CAShapeLayer layer];
+        _hpRedLayer.fillColor = [UIColor colorWithRed:0.95f green:0.22f blue:0.22f alpha:1.0f].CGColor;
+        _hpRedLayer.actions = noAnim;
+        [self.layer addSublayer:_hpRedLayer];
 
         _fovLayer = [CAShapeLayer layer];
         _fovLayer.fillColor = [UIColor clearColor].CGColor;
@@ -1169,6 +1252,8 @@ static BOOL g_lastInstLoot = NO;
 @implementation IrisStandaloneDriver
 + (void)onTick:(CADisplayLink *)link {
     if (g_saHasFlu || !g_saVerified) {
+        __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
+        g_hookAimLocal = NULL;
         if (g_espView) g_espView.hidden = YES;
         return;
     }
@@ -1219,6 +1304,9 @@ static BOOL g_lastInstLoot = NO;
     void *match = fn_CurrentMatch();
     g_diagMatch = is_valid_ptr(match);
     void *local = fn_CurrentLocalPlayer ? fn_CurrentLocalPlayer() : NULL;
+    if (!is_valid_ptr(local) && fn_GetLocalPlayerOrObServer) {
+        local = fn_GetLocalPlayerOrObServer();
+    }
     if (!is_valid_ptr(local)) local = NULL;
     void *players[100];
     int pCount = 0;
@@ -1376,9 +1464,11 @@ static BOOL g_lastInstLoot = NO;
     UIBezierPath *bonePath    = [UIBezierPath bezierPath];
     UIBezierPath *boneInvPath = [UIBezierPath bezierPath];
     UIBezierPath *hpBgPath    = [UIBezierPath bezierPath];
+    UIBezierPath *hpGreenPath = [UIBezierPath bezierPath];
+    UIBezierPath *hpYellowPath= [UIBezierPath bezierPath];
+    UIBezierPath *hpRedPath   = [UIBezierPath bezierPath];
 
     int nearby = 0;
-    NSUInteger usedHpLayers = 0;
     NSUInteger usedTextLayers = 0;
 
     void *bestTarget = NULL;
@@ -1400,13 +1490,16 @@ static BOOL g_lastInstLoot = NO;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
 
-    int localTeam = (local && fn_GetTeamIndex) ? fn_GetTeamIndex(local) : -1;
+    int localTeam = is_player_instance(local) ? *(int32_t *)((uint8_t *)local + 0x4A8) : -1;
+    if (localTeam < 0 && local && fn_GetTeamIndex) localTeam = fn_GetTeamIndex(local);
     for (int i = 0; i < pCount; i++) {
         void *p = players[i];
         if (!is_player_instance(p) || p == local) continue;
         if (fn_IsLocalPlayer && fn_IsLocalPlayer(p)) continue;
         if (fn_IsLocalTeammate && fn_IsLocalTeammate(p)) continue;
-        if (localTeam >= 0 && fn_GetTeamIndex && fn_GetTeamIndex(p) == localTeam) continue;
+        if (fn_FacadeIsLocalTeammate && fn_FacadeIsLocalTeammate(p)) continue;
+        int pTeam = *(int32_t *)((uint8_t *)p + 0x4A8);
+        if (localTeam >= 0 && pTeam == localTeam) continue;
         if (fn_GetIsDieing && fn_GetIsDieing(p)) continue;
         if (fn_GetIsDead && fn_GetIsDead(p)) continue;
 
@@ -1477,10 +1570,8 @@ static BOOL g_lastInstLoot = NO;
                 [hpBgPath appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(barX - 0.5f, boxY - 0.5f, barW + 1.0f, bh + 1.0f)]];
 
                 float fillH = bh * hpRatio;
-                CAShapeLayer *hpLayer = [g_espView hpFillLayerAtIndex:usedHpLayers++];
-                hpLayer.hidden = NO;
-                hpLayer.fillColor = [UIColor colorWithRed:(1.0f - hpRatio) green:hpRatio blue:0.1f alpha:1.0f].CGColor;
-                hpLayer.path = [UIBezierPath bezierPathWithRect:CGRectMake(barX, boxY + (bh - fillH), barW, fillH)].CGPath;
+                UIBezierPath *hpTier = (hpRatio > 0.6f) ? hpGreenPath : ((hpRatio > 0.3f) ? hpYellowPath : hpRedPath);
+                [hpTier appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(barX, boxY + (bh - fillH), barW, fillH)]];
             }
             if (espNick || espDist) {
                 NSString *nick = @"";
@@ -1541,9 +1632,6 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    for (NSUInteger idx = usedHpLayers; idx < g_espView.hpFillPool.count; idx++) {
-        g_espView.hpFillPool[idx].hidden = YES;
-    }
     for (NSUInteger idx = usedTextLayers; idx < g_espView.textPool.count; idx++) {
         g_espView.textPool[idx].hidden = YES;
     }
@@ -1573,6 +1661,9 @@ static BOOL g_lastInstLoot = NO;
         g_espView.boneInvLayer.path = boneInvPath.CGPath;
 
         g_espView.hpBgLayer.path = espHealth ? hpBgPath.CGPath : NULL;
+        g_espView.hpGreenLayer.path = espHealth ? hpGreenPath.CGPath : NULL;
+        g_espView.hpYellowLayer.path = espHealth ? hpYellowPath.CGPath : NULL;
+        g_espView.hpRedLayer.path = espHealth ? hpRedPath.CGPath : NULL;
 
         if (g_cfgShadow[0x5f19af] && nearby > 0) {
             float *cc = (float *)(g_cfgShadow + 0x5f1a14);
@@ -1590,6 +1681,9 @@ static BOOL g_lastInstLoot = NO;
         g_espView.boneLayer.path = NULL;
         g_espView.boneInvLayer.path = NULL;
         g_espView.hpBgLayer.path = NULL;
+        g_espView.hpGreenLayer.path = NULL;
+        g_espView.hpYellowLayer.path = NULL;
+        g_espView.hpRedLayer.path = NULL;
         g_espView.counterLbl.hidden = YES;
     }
 
@@ -1603,17 +1697,34 @@ static BOOL g_lastInstLoot = NO;
 
     [CATransaction commit];
 
+    int32_t aimMethod = *(int32_t *)(g_cfgShadow + slot + 0x04); // 0=Camera, 1=Silent(snap-on-fire)
     if (bestTarget && local && fn_SetAimRotation &&
         isfinite(bestBonePos.x) && isfinite(bestBonePos.y) && isfinite(bestBonePos.z) &&
         fabsf(bestBonePos.x) < 10000.0f && fabsf(bestBonePos.y) < 10000.0f && fabsf(bestBonePos.z) < 10000.0f &&
         (fabsf(bestBonePos.x) > 0.01f || fabsf(bestBonePos.y) > 0.01f || fabsf(bestBonePos.z) > 0.01f)) {
         Quat targetQ = look_rotation(camPos, bestBonePos);
-        if (aimSmooth > 0.01f && aimSmooth < 0.99f && fn_GetAimRotation) {
-            Quat curQ = fn_GetAimRotation(local);
-            targetQ = quat_slerp(curQ, targetQ, aimSmooth);
+        if (aimMethod == 1) {
+            BOOL firing = fn_IsFiring ? fn_IsFiring(local) : NO;
+            if (firing) {
+                g_hookAimLocal = local;
+                g_hookAimQuat = targetQ;
+                __atomic_store_n(&g_hookAimPending, YES, __ATOMIC_RELEASE);
+                fn_SetAimRotation(local, targetQ, NO);
+            } else {
+                __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
+            }
+        } else {
+            if (aimSmooth > 0.01f && aimSmooth < 0.99f && fn_GetAimRotation) {
+                Quat curQ = fn_GetAimRotation(local);
+                targetQ = quat_slerp(curQ, targetQ, aimSmooth);
+            }
+            g_hookAimLocal = local;
+            g_hookAimQuat = targetQ;
+            __atomic_store_n(&g_hookAimPending, YES, __ATOMIC_RELEASE);
+            fn_SetAimRotation(local, targetQ, NO);
         }
-        fn_SetAimRotation(local, targetQ, NO);
     } else if (g_cfgShadow[0x5f1a58] && local && fn_SetAimRotation) {
+        __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
         // Spinbot (0x5f1a58 + SpinSpeed 0x5f1a5c in deg/s)
         float spinSpeed = *(float *)(g_cfgShadow + 0x5f1a5c);
         if (!isfinite(spinSpeed)) spinSpeed = 720.0f;
@@ -1623,6 +1734,9 @@ static BOOL g_lastInstLoot = NO;
         g_spinYaw = fmodf(g_spinYaw + spinSpeed * (float)(M_PI / 180.0) * dt, (float)(2.0 * M_PI));
         Quat spinQ = { 0.0f, sinf(g_spinYaw * 0.5f), 0.0f, cosf(g_spinYaw * 0.5f) };
         fn_SetAimRotation(local, spinQ, YES);
+    } else {
+        __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
+        g_hookAimLocal = NULL;
     }
 }
 @end
