@@ -202,7 +202,7 @@ static void *uf_dlsym(void *ufHandle, const char *sym) {
 }
 
 static void (*orig_MJG_LateUpdate)(void *self, void *methodInfo) = NULL;
-static _Atomic BOOL g_hookAimPending = NO;
+static volatile int g_hookAimPending = 0;
 static void * volatile g_hookAimLocal = NULL;
 static Quat g_hookAimQuat = {0, 0, 0, 1};
 
