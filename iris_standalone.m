@@ -436,94 +436,119 @@ static void iris_stage_fluorite_zip(void) {
     NSString *zipPath = [bPath stringByAppendingPathComponent:@"fluorite.zip"];
     if (![[NSFileManager defaultManager] fileExistsAtPath:zipPath]) return;
 
-    FILE *zf = fopen(zipPath.UTF8String, "rb");
-    if (!zf) return;
-    fseeko(zf, 0, SEEK_END);
-    off_t fsz = ftello(zf);
-    off_t searchStart = fsz > 65557 ? fsz - 65557 : 0;
-    fseeko(zf, searchStart, SEEK_SET);
-    size_t tailSz = (size_t)(fsz - searchStart);
-    uint8_t *tail = (uint8_t *)malloc(tailSz);
-    if (!tail || fread(tail, 1, tailSz, zf) != tailSz) { free(tail); fclose(zf); return; }
+    static BOOL s_stagingScheduled = NO;
+    if (s_stagingScheduled) return;
+    s_stagingScheduled = YES;
 
-    off_t eocdOff = -1;
-    for (ssize_t i = (ssize_t)tailSz - 22; i >= 0; i--) {
-        if (memcmp(tail + i, "PK\x05\x06", 4) == 0) { eocdOff = i; break; }
-    }
-    if (eocdOff < 0) { free(tail); fclose(zf); return; }
-    uint32_t cdSize = *(uint32_t *)(tail + eocdOff + 12);
-    uint32_t cdOffset = *(uint32_t *)(tail + eocdOff + 16);
-    free(tail);
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        static BOOL s_started = NO;
+        if (s_started) return;
+        s_started = YES;
 
-    uint8_t *cd = (uint8_t *)malloc(cdSize);
-    if (!cd || fseeko(zf, (off_t)cdOffset, SEEK_SET) != 0 || fread(cd, 1, cdSize, zf) != cdSize) {
-        free(cd); fclose(zf); return;
-    }
-
-    const char *targets[5] = {
-        "FreeFire",
-        "Info.plist",
-        "_CodeSignature/CodeResources",
-        "Frameworks/DataDomeSDK.framework/DataDomeSDK",
-        "Frameworks/UnityFramework.framework/UnityFramework"
-    };
-    int extracted = 0;
-    uint32_t pos = 0;
-    while (pos + 46 <= cdSize) {
-        if (memcmp(cd + pos, "PK\x01\x02", 4) != 0) break;
-        uint16_t method = *(uint16_t *)(cd + pos + 10);
-        uint32_t compSz = *(uint32_t *)(cd + pos + 20);
-        uint32_t uncompSz = *(uint32_t *)(cd + pos + 24);
-        uint16_t nlen = *(uint16_t *)(cd + pos + 28);
-        uint16_t xlen = *(uint16_t *)(cd + pos + 30);
-        uint16_t clen = *(uint16_t *)(cd + pos + 32);
-        uint32_t lfhOff = *(uint32_t *)(cd + pos + 42);
-        if (pos + 46 + nlen <= cdSize) {
-            char nameBuf[512];
-            size_t copyLen = nlen < sizeof(nameBuf) - 1 ? nlen : sizeof(nameBuf) - 1;
-            memcpy(nameBuf, cd + pos + 46, copyLen);
-            nameBuf[copyLen] = '\0';
-            for (int t = 0; t < 5; t++) {
-                if (strcmp(nameBuf, targets[t]) == 0) {
-                    NSString *dst = [cleanDir stringByAppendingPathComponent:[NSString stringWithUTF8String:targets[t]]];
-                    if (write_zip_entry(zf, lfhOff, method, compSz, uncompSz, dst)) extracted++;
-                    break;
+        UIWindow *w = nil;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) {
+                for (UIWindow *cand in ((UIWindowScene *)s).windows) {
+                    if (cand.isKeyWindow) { w = cand; break; }
                 }
+                if (!w) w = ((UIWindowScene *)s).windows.firstObject;
+                if (w) break;
             }
         }
-        pos += 46 + nlen + xlen + clen;
-    }
-    free(cd);
-    fclose(zf);
+        UILabel *toast = nil;
+        if (w) {
+            toast = [[UILabel alloc] initWithFrame:CGRectMake((w.bounds.size.width - 280) * 0.5, (w.bounds.size.height - 64) * 0.5, 280, 64)];
+            toast.backgroundColor = [UIColor colorWithRed:0.14 green:0.15 blue:0.17 alpha:0.96];
+            toast.textColor = [UIColor whiteColor];
+            toast.textAlignment = NSTextAlignmentCenter;
+            toast.numberOfLines = 2;
+            toast.layer.cornerRadius = 14;
+            toast.clipsToBounds = YES;
+            toast.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+            toast.text = @"Setup\nStaging anti-ban...";
+            [w addSubview:toast];
+            [w bringSubviewToFront:toast];
+        }
 
-    if (extracted == 5) {
-        [@"1" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        g_cleanStaged = YES;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            UIWindow *w = nil;
-            for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-                if ([s isKindOfClass:[UIWindowScene class]]) {
-                    w = ((UIWindowScene *)s).windows.firstObject;
-                    if (w) break;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            FILE *zf = fopen(zipPath.UTF8String, "rb");
+            if (!zf) return;
+            fseeko(zf, 0, SEEK_END);
+            off_t fsz = ftello(zf);
+            off_t searchStart = fsz > 65557 ? fsz - 65557 : 0;
+            fseeko(zf, searchStart, SEEK_SET);
+            size_t tailSz = (size_t)(fsz - searchStart);
+            uint8_t *tail = (uint8_t *)malloc(tailSz);
+            if (!tail || fread(tail, 1, tailSz, zf) != tailSz) { free(tail); fclose(zf); return; }
+
+            off_t eocdOff = -1;
+            for (ssize_t i = (ssize_t)tailSz - 22; i >= 0; i--) {
+                if (memcmp(tail + i, "PK\x05\x06", 4) == 0) { eocdOff = i; break; }
+            }
+            if (eocdOff < 0) { free(tail); fclose(zf); return; }
+            uint32_t cdSize = *(uint32_t *)(tail + eocdOff + 12);
+            uint32_t cdOffset = *(uint32_t *)(tail + eocdOff + 16);
+            free(tail);
+
+            uint8_t *cd = (uint8_t *)malloc(cdSize);
+            if (!cd || fseeko(zf, (off_t)cdOffset, SEEK_SET) != 0 || fread(cd, 1, cdSize, zf) != cdSize) {
+                free(cd); fclose(zf); return;
+            }
+
+            const char *targets[5] = {
+                "FreeFire",
+                "Info.plist",
+                "_CodeSignature/CodeResources",
+                "Frameworks/DataDomeSDK.framework/DataDomeSDK",
+                "Frameworks/UnityFramework.framework/UnityFramework"
+            };
+            int extracted = 0;
+            uint32_t pos = 0;
+            while (pos + 46 <= cdSize) {
+                if (memcmp(cd + pos, "PK\x01\x02", 4) != 0) break;
+                uint16_t method = *(uint16_t *)(cd + pos + 10);
+                uint32_t compSz = *(uint32_t *)(cd + pos + 20);
+                uint32_t uncompSz = *(uint32_t *)(cd + pos + 24);
+                uint16_t nlen = *(uint16_t *)(cd + pos + 28);
+                uint16_t xlen = *(uint16_t *)(cd + pos + 30);
+                uint16_t clen = *(uint16_t *)(cd + pos + 32);
+                uint32_t lfhOff = *(uint32_t *)(cd + pos + 42);
+                if (pos + 46 + nlen <= cdSize) {
+                    char nameBuf[512];
+                    size_t copyLen = nlen < sizeof(nameBuf) - 1 ? nlen : sizeof(nameBuf) - 1;
+                    memcpy(nameBuf, cd + pos + 46, copyLen);
+                    nameBuf[copyLen] = '\0';
+                    for (int t = 0; t < 5; t++) {
+                        if (strcmp(nameBuf, targets[t]) == 0) {
+                            NSString *dst = [cleanDir stringByAppendingPathComponent:[NSString stringWithUTF8String:targets[t]]];
+                            if (write_zip_entry(zf, lfhOff, method, compSz, uncompSz, dst)) extracted++;
+                            break;
+                        }
+                    }
                 }
+                pos += 46 + nlen + xlen + clen;
             }
-            if (w) {
-                UILabel *toast = [[UILabel alloc] initWithFrame:CGRectMake((w.bounds.size.width - 280) * 0.5, (w.bounds.size.height - 64) * 0.5, 280, 64)];
-                toast.backgroundColor = [UIColor colorWithRed:0.14 green:0.15 blue:0.17 alpha:0.96];
-                toast.textColor = [UIColor whiteColor];
-                toast.textAlignment = NSTextAlignmentCenter;
-                toast.numberOfLines = 2;
-                toast.layer.cornerRadius = 14;
-                toast.clipsToBounds = YES;
-                toast.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-                toast.text = @"Setup\nStaging complete — reopen the app.";
-                [w addSubview:toast];
+            free(cd);
+            fclose(zf);
+
+            if (extracted == 5) {
+                [@"1" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                g_cleanStaged = YES;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (toast) {
+                        toast.text = @"Setup\nStaging complete — reopen the app.";
+                        [toast.superview bringSubviewToFront:toast];
+                    }
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        exit(0);
+                    });
+                });
             }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                exit(0);
-            });
         });
-    }
+    }];
 }
 
 static const char *(*orig_dyld_get_image_name)(uint32_t image_index) = NULL;
@@ -714,6 +739,14 @@ static NSDictionary *hook_infoDictionary(id self, SEL _cmd) {
     return orig_infoDictionary ? orig_infoDictionary(self, _cmd) : nil;
 }
 
+static NSString *(*orig_executablePath)(id self, SEL _cmd) = NULL;
+static NSString *hook_executablePath(id self, SEL _cmd) {
+    if (g_cleanStaged && self == [NSBundle mainBundle]) {
+        return [NSString stringWithFormat:@"%s/FreeFire", g_cleanRoot];
+    }
+    return orig_executablePath ? orig_executablePath(self, _cmd) : nil;
+}
+
 static NSUncaughtExceptionHandler *g_prevExHandler = NULL;
 static void iris_safe_exception_handler(NSException *ex) {
     if (g_prevExHandler) g_prevExHandler(ex);
@@ -735,6 +768,8 @@ static void iris_antiban_init(void) {
     if (fcd) orig_contentsOfDir = (NSArray<NSString *> *(*)(id, SEL, NSString *, NSError **))method_setImplementation(fcd, (IMP)hook_contentsOfDir);
     Method bid = class_getInstanceMethod([NSBundle class], @selector(infoDictionary));
     if (bid) orig_infoDictionary = (NSDictionary *(*)(id, SEL))method_setImplementation(bid, (IMP)hook_infoDictionary);
+    Method bep = class_getInstanceMethod([NSBundle class], @selector(executablePath));
+    if (bep) orig_executablePath = (NSString *(*)(id, SEL))method_setImplementation(bep, (IMP)hook_executablePath);
 
     IrisRebind rebinds[] = {
         { "_dyld_get_image_name", (void *)hook_dyld_get_image_name, (void **)&orig_dyld_get_image_name },
