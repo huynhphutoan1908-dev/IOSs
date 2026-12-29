@@ -1406,7 +1406,9 @@ static void ensure_gate(NSString *autoVerifyKey);
         UIView *info = [self makeRowCard:48];
         UILabel *kLbl = [[UILabel alloc] init];
         kLbl.translatesAutoresizingMaskIntoConstraints = NO;
-        kLbl.text = [NSString stringWithFormat:@"OB56 1.2.1 | 1.35.1 • Key: %@", g_activeKey ?: @"Active"];
+        kLbl.text = flu_is_loaded()
+            ? [NSString stringWithFormat:@"OB56 1.2.1 | 1.35.1 • Key: %@", g_activeKey ?: @"Active"]
+            : [NSString stringWithFormat:@"%@ • %@", g_activeKey ?: @"Active", iris_standalone_status()];
         kLbl.textColor = [UIColor whiteColor];
         kLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightSemibold];
         [info addSubview:kLbl];

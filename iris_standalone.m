@@ -103,6 +103,7 @@ static void *(*p_il2cpp_class_get_fields)(void *klass, void **iter) = NULL;
 static const char *(*p_il2cpp_field_get_name)(void *field) = NULL;
 static size_t (*p_il2cpp_field_get_offset)(void *field) = NULL;
 static void *(*p_il2cpp_object_get_class)(void *obj) = NULL;
+static void *(*p_il2cpp_class_get_parent)(void *klass) = NULL;
 static void *(*p_il2cpp_thread_attach)(void *domain) = NULL;
 static BOOL  (*p_il2cpp_method_is_instance)(void *method) = NULL;
 
@@ -147,6 +148,8 @@ static void  (*fn_DoAutoPickUp)(void) = NULL;
 static void *(*fn_CameraMain)(void) = NULL;
 static void  (*fn_WorldToScreenInjected)(void *cam, Vec3 *pos, int eye, Vec3 *out) = NULL;
 static void  (*fn_CameraSetAspect)(void *cam, float aspect) = NULL;
+static int   (*fn_ScreenGetWidth)(void) = NULL;
+static int   (*fn_ScreenGetHeight)(void) = NULL;
 static void  (*fn_TransformGetPosInjected)(void *tf, Vec3 *out) = NULL;
 static void  (*fn_RenderSettingsSetFog)(BOOL fog) = NULL;
 
@@ -205,6 +208,7 @@ static BOOL resolve_il2cpp(void) {
     p_il2cpp_field_get_name = uf_dlsym(ufHandle, "il2cpp_field_get_name");
     p_il2cpp_field_get_offset = uf_dlsym(ufHandle, "il2cpp_field_get_offset");
     p_il2cpp_object_get_class = uf_dlsym(ufHandle, "il2cpp_object_get_class");
+    p_il2cpp_class_get_parent = uf_dlsym(ufHandle, "il2cpp_class_get_parent");
     p_il2cpp_thread_attach = uf_dlsym(ufHandle, "il2cpp_thread_attach");
     p_il2cpp_method_is_instance = uf_dlsym(ufHandle, "il2cpp_method_is_instance");
 
@@ -222,6 +226,7 @@ static BOOL resolve_il2cpp(void) {
     void *clsSet    = find_class_in_domain("COW", "GameSettingData");
     void *clsPickup = find_class_in_domain("COW", "AutoPickUpHelper");
     void *clsCam    = find_class_in_domain("UnityEngine", "Camera");
+    void *clsScreen = find_class_in_domain("UnityEngine", "Screen");
     void *clsTf     = find_class_in_domain("UnityEngine", "Transform");
     void *clsRS     = find_class_in_domain("UnityEngine", "RenderSettings");
 
@@ -272,6 +277,10 @@ static BOOL resolve_il2cpp(void) {
     fn_CameraMain           = method_ptr(clsCam, "get_main", 0);
     fn_WorldToScreenInjected = method_ptr(clsCam, "WorldToScreenPoint_Injected", 3);
     fn_CameraSetAspect      = method_ptr(clsCam, "set_aspect", 1);
+    if (clsScreen) {
+        fn_ScreenGetWidth   = static_method_ptr(clsScreen, "get_width", 0);
+        fn_ScreenGetHeight  = static_method_ptr(clsScreen, "get_height", 0);
+    }
     fn_TransformGetPosInjected = method_ptr(clsTf, "get_position_Injected", 1);
     fn_RenderSettingsSetFog = clsRS ? method_ptr(clsRS, "set_fog", 1) : NULL;
 
@@ -287,9 +296,13 @@ static NSString *il2cpp_str_to_ns(void *strObj) {
     return [[NSString alloc] initWithCharacters:chars length:(NSUInteger)len];
 }
 
-// Finds Dictionary<TKey, Player> (stride 0x18/0x20) or List<Player> on Match dynamically
+// Finds Dictionary<TKey, Player> (stride 0x18/0x20) or List<Player> on Match (walking parent classes + 1 nested level)
 static size_t g_playersFieldOff = 0;
+static size_t g_playersSubOff = 0;
 static int g_playersKind = 0; // 1=Dict(0x18), 2=Dict(0x20), 3=List
+static int g_diagMatch = 0;
+static int g_diagPlayers = 0;
+static int g_diagCam = 0;
 
 static int try_read_players(void *val, int kind, void **outPlayers, int maxPlayers) {
     if (!val || (uintptr_t)val <= 0x100000) return 0;
@@ -336,26 +349,61 @@ static int collect_players_from_match(void *match, void **outPlayers, int maxPla
     if (!match || !p_il2cpp_object_get_class || !p_il2cpp_class_get_fields) return 0;
     if (g_playersFieldOff && g_playersKind) {
         void *val = *(void **)((uint8_t *)match + g_playersFieldOff);
+        if (g_playersSubOff && val && (uintptr_t)val > 0x100000) {
+            val = *(void **)((uint8_t *)val + g_playersSubOff);
+        }
         return try_read_players(val, g_playersKind, outPlayers, maxPlayers);
     }
     void *mCls = p_il2cpp_object_get_class(match);
-    void *iter = NULL;
-    void *f = NULL;
-    while ((f = p_il2cpp_class_get_fields(mCls, &iter)) != NULL) {
-        size_t off = p_il2cpp_field_get_offset(f);
-        if (off < 0x10 || off > 0x1000) continue;
-        void *val = *(void **)((uint8_t *)match + off);
-        if (!val || (uintptr_t)val <= 0x100000) continue;
-        for (int kind = 1; kind <= 3; kind++) {
-            int n = try_read_players(val, kind, outPlayers, maxPlayers);
-            if (n > 0) {
-                g_playersFieldOff = off;
-                g_playersKind = kind;
-                return n;
+    for (void *c = mCls; c; c = p_il2cpp_class_get_parent ? p_il2cpp_class_get_parent(c) : NULL) {
+        void *iter = NULL;
+        void *f = NULL;
+        while ((f = p_il2cpp_class_get_fields(c, &iter)) != NULL) {
+            size_t off = p_il2cpp_field_get_offset(f);
+            if (off < 0x10 || off > 0x1000) continue;
+            void *val = *(void **)((uint8_t *)match + off);
+            if (!val || (uintptr_t)val <= 0x100000) continue;
+            for (int kind = 1; kind <= 3; kind++) {
+                int n = try_read_players(val, kind, outPlayers, maxPlayers);
+                if (n > 0) {
+                    g_playersFieldOff = off;
+                    g_playersSubOff = 0;
+                    g_playersKind = kind;
+                    return n;
+                }
+            }
+            // Depth-1 nested manager scan (e.g. match->m_PlayerMgr->m_Players)
+            void *subCls = p_il2cpp_object_get_class(val);
+            if (subCls) {
+                void *siter = NULL;
+                void *sf = NULL;
+                while ((sf = p_il2cpp_class_get_fields(subCls, &siter)) != NULL) {
+                    size_t soff = p_il2cpp_field_get_offset(sf);
+                    if (soff < 0x10 || soff > 0x400) continue;
+                    void *sval = *(void **)((uint8_t *)val + soff);
+                    if (!sval || (uintptr_t)sval <= 0x100000) continue;
+                    for (int kind = 1; kind <= 3; kind++) {
+                        int n = try_read_players(sval, kind, outPlayers, maxPlayers);
+                        if (n > 0) {
+                            g_playersFieldOff = off;
+                            g_playersSubOff = soff;
+                            g_playersKind = kind;
+                            return n;
+                        }
+                    }
+                }
             }
         }
     }
     return 0;
+}
+
+NSString *iris_standalone_status(void) {
+    return [NSString stringWithFormat:@"IL2CPP:%@ Match:%@ Players:%d Cam:%@",
+            g_il2cppReady ? @"OK" : @"NO",
+            g_diagMatch ? @"OK" : @"NO",
+            g_diagPlayers,
+            g_diagCam ? @"OK" : @"NO"];
 }
 
 #pragma mark - Anti-Ban Layer (Standalone Mach-O GOT Rebinding + ObjC Swizzle)
@@ -948,11 +996,17 @@ static BOOL w2s(void *cam, Vec3 world, CGFloat sw, CGFloat sh, CGPoint *outPt) {
     Vec3 scr = {0, 0, 0};
     fn_WorldToScreenInjected(cam, &world, 2 /* MonoOrStereoscopicEye.Mono */, &scr);
     if (scr.z <= 0.1f) return NO;
-    // Unity screen Y is bottom-up; UIKit is top-down
-    CGFloat scale = [UIScreen mainScreen].scale;
-    if (scale <= 0) scale = 1.0;
-    outPt->x = scr.x / scale;
-    outPt->y = sh - (scr.y / scale);
+    CGFloat uw = (fn_ScreenGetWidth) ? (CGFloat)fn_ScreenGetWidth() : 0;
+    CGFloat uh = (fn_ScreenGetHeight) ? (CGFloat)fn_ScreenGetHeight() : 0;
+    if (uw > 0 && uh > 0) {
+        outPt->x = (scr.x / uw) * sw;
+        outPt->y = sh - ((scr.y / uh) * sh);
+    } else {
+        CGFloat scale = [UIScreen mainScreen].scale;
+        if (scale <= 0) scale = 1.0;
+        outPt->x = scr.x / scale;
+        outPt->y = sh - (scr.y / scale);
+    }
     return YES;
 }
 
@@ -1108,6 +1162,7 @@ static BOOL g_lastInstLoot = NO;
         }
     }
     void *cam = fn_CameraMain();
+    g_diagCam = (cam != NULL);
     if (!cam) return;
     if (fn_CameraSetAspect && g_cfgShadow[0x5f1a53]) {
         float ratio = *(float *)(g_cfgShadow + 0x5f1a54);
@@ -1118,9 +1173,11 @@ static BOOL g_lastInstLoot = NO;
     CGFloat sh = g_espView.bounds.size.height;
 
     void *match = fn_CurrentMatch();
+    g_diagMatch = (match != NULL);
     void *local = fn_CurrentLocalPlayer ? fn_CurrentLocalPlayer() : NULL;
     void *players[100];
     int pCount = collect_players_from_match(match, players, 100);
+    g_diagPlayers = pCount;
 
     // Misc: NoSpread & ShotDelay via PlayerAttributes
     BOOL noSpreadOn = g_cfgShadow[0x5f1a51] != 0;
@@ -1165,7 +1222,8 @@ static BOOL g_lastInstLoot = NO;
         if (instLootOn && fn_EnableAutoPickup) fn_EnableAutoPickup();
         if (fn_SetAutoPickupSwitch) fn_SetAutoPickupSwitch(instLootOn);
     }
-    if (instLootOn && fn_DoAutoPickUp) {
+    static int lootTick = 0;
+    if (instLootOn && fn_DoAutoPickUp && (++lootTick % 10 == 0)) {
         fn_DoAutoPickUp();
     }
 

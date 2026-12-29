@@ -15,6 +15,7 @@ void iris_standalone_set_streamproof(BOOL enabled);
 // Starts standalone anti-ban + IL2CPP ESP/Aimbot/Misc loop (no-op if libFluorite.dylib is loaded).
 void iris_standalone_start(BOOL isVerified, BOOL hasFlu);
 void iris_standalone_set_verified(BOOL isVerified);
+NSString *iris_standalone_status(void);
 
 #ifdef __cplusplus
 }
