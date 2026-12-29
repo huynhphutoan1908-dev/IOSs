@@ -113,7 +113,7 @@ static BOOL  (*p_il2cpp_method_is_instance)(void *method) = NULL;
 static BOOL g_il2cppReady = NO;
 static void *g_clsPlayer = NULL;
 static void *g_playerSysType = NULL;
-static void *(*fn_FindObjectsOfType)(void *sysType) = NULL;
+static void *g_mFindObjectsOfType = NULL;
 static void *(*fn_CurrentMatch)(void) = NULL;
 static void *(*fn_CurrentLocalPlayer)(void) = NULL;
 
@@ -246,7 +246,7 @@ static BOOL resolve_il2cpp(void) {
         if (t) g_playerSysType = p_il2cpp_type_get_object(t);
     }
     if (clsObj) {
-        fn_FindObjectsOfType = static_method_ptr(clsObj, "FindObjectsOfType", 1);
+        g_mFindObjectsOfType = p_il2cpp_class_get_method_from_name(clsObj, "FindObjectsOfType", 1);
     }
 
     fn_CurrentMatch         = method_ptr(clsFacade, "CurrentMatch", 0);
@@ -312,106 +312,32 @@ static NSString *il2cpp_str_to_ns(void *strObj) {
     return [[NSString alloc] initWithCharacters:chars length:(NSUInteger)len];
 }
 
-// Finds Dictionary<TKey, Player> (stride 0x18/0x20) or List<Player> on Match (walking parent classes + 1 nested level)
-static size_t g_playersFieldOff = 0;
-static size_t g_playersSubOff = 0;
-static int g_playersKind = 0; // 1=Dict(0x18), 2=Dict(0x20), 3=List
+static inline BOOL is_valid_ptr(const void *p) {
+    uintptr_t v = (uintptr_t)p;
+    return v > 0x100000000ULL && v < 0x800000000000ULL && (v & 7) == 0;
+}
+
 static int g_diagMatch = 0;
 static int g_diagPlayers = 0;
 static int g_diagCam = 0;
 
-static int try_read_players(void *val, int kind, void **outPlayers, int maxPlayers) {
-    if (!val || (uintptr_t)val <= 0x100000) return 0;
-    if (kind == 1 || kind == 2) {
-        size_t stride = (kind == 1) ? 0x18 : 0x20;
-        size_t valOff = (kind == 1) ? 0x10 : 0x18;
-        void *entries = *(void **)((uint8_t *)val + 0x18);
-        int32_t cnt = *(int32_t *)((uint8_t *)val + 0x20);
-        if (!entries || (uintptr_t)entries <= 0x100000 || cnt <= 0 || cnt > 200) return 0;
-        int32_t arrLen = *(int32_t *)((uint8_t *)entries + 0x18);
-        if (arrLen <= 0 || arrLen > 256) return 0;
-        uint8_t *base = (uint8_t *)entries + 0x20;
-        int n = 0;
-        for (int i = 0; i < arrLen && n < maxPlayers; i++) {
-            int32_t hash = *(int32_t *)(base + i * stride);
-            if (hash >= 0) {
-                void *p = *(void **)(base + i * stride + valOff);
-                if (p && (uintptr_t)p > 0x100000 && p_il2cpp_object_get_class(p) == g_clsPlayer) {
-                    outPlayers[n++] = p;
-                }
-            }
-        }
-        return n;
-    } else if (kind == 3) {
-        void *items = *(void **)((uint8_t *)val + 0x10);
-        int32_t sz = *(int32_t *)((uint8_t *)val + 0x18);
-        if (!items || (uintptr_t)items <= 0x100000 || sz <= 0 || sz > 200) return 0;
-        int32_t arrLen = *(int32_t *)((uint8_t *)items + 0x18);
-        if (arrLen <= 0 || arrLen > 256 || sz > arrLen) return 0;
-        void **elems = (void **)((uint8_t *)items + 0x20);
-        int n = 0;
-        for (int i = 0; i < sz && n < maxPlayers; i++) {
-            void *p = elems[i];
-            if (p && (uintptr_t)p > 0x100000 && p_il2cpp_object_get_class(p) == g_clsPlayer) {
-                outPlayers[n++] = p;
-            }
-        }
-        return n;
-    }
-    return 0;
-}
-
-static int collect_players_from_match(void *match, void **outPlayers, int maxPlayers) {
-    if (!match || !p_il2cpp_object_get_class || !p_il2cpp_class_get_fields) return 0;
-    if (g_playersFieldOff && g_playersKind) {
-        void *val = *(void **)((uint8_t *)match + g_playersFieldOff);
-        if (g_playersSubOff && val && (uintptr_t)val > 0x100000) {
-            val = *(void **)((uint8_t *)val + g_playersSubOff);
-        }
-        return try_read_players(val, g_playersKind, outPlayers, maxPlayers);
-    }
-    void *mCls = p_il2cpp_object_get_class(match);
-    for (void *c = mCls; c; c = p_il2cpp_class_get_parent ? p_il2cpp_class_get_parent(c) : NULL) {
-        void *iter = NULL;
-        void *f = NULL;
-        while ((f = p_il2cpp_class_get_fields(c, &iter)) != NULL) {
-            size_t off = p_il2cpp_field_get_offset(f);
-            if (off < 0x10 || off > 0x1000) continue;
-            void *val = *(void **)((uint8_t *)match + off);
-            if (!val || (uintptr_t)val <= 0x100000) continue;
-            for (int kind = 1; kind <= 3; kind++) {
-                int n = try_read_players(val, kind, outPlayers, maxPlayers);
-                if (n > 0) {
-                    g_playersFieldOff = off;
-                    g_playersSubOff = 0;
-                    g_playersKind = kind;
-                    return n;
-                }
-            }
-            // Depth-1 nested manager scan (e.g. match->m_PlayerMgr->m_Players)
-            void *subCls = p_il2cpp_object_get_class(val);
-            if (subCls) {
-                void *siter = NULL;
-                void *sf = NULL;
-                while ((sf = p_il2cpp_class_get_fields(subCls, &siter)) != NULL) {
-                    size_t soff = p_il2cpp_field_get_offset(sf);
-                    if (soff < 0x10 || soff > 0x400) continue;
-                    void *sval = *(void **)((uint8_t *)val + soff);
-                    if (!sval || (uintptr_t)sval <= 0x100000) continue;
-                    for (int kind = 1; kind <= 3; kind++) {
-                        int n = try_read_players(sval, kind, outPlayers, maxPlayers);
-                        if (n > 0) {
-                            g_playersFieldOff = off;
-                            g_playersSubOff = soff;
-                            g_playersKind = kind;
-                            return n;
-                        }
-                    }
-                }
-            }
+static int collect_players_safe(void **outPlayers, int maxPlayers) {
+    if (!g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return 0;
+    void *args[1] = { g_playerSysType };
+    void *exc = NULL;
+    void *arr = p_il2cpp_runtime_invoke(g_mFindObjectsOfType, NULL, args, &exc);
+    if (exc || !is_valid_ptr(arr)) return 0;
+    int32_t arrLen = *(int32_t *)((uint8_t *)arr + 0x18);
+    if (arrLen <= 0 || arrLen > 120) return 0;
+    void **elems = (void **)((uint8_t *)arr + 0x20);
+    int n = 0;
+    for (int i = 0; i < arrLen && n < maxPlayers; i++) {
+        void *p = elems[i];
+        if (is_valid_ptr(p) && p_il2cpp_object_get_class(p) == g_clsPlayer) {
+            outPlayers[n++] = p;
         }
     }
-    return 0;
+    return n;
 }
 
 NSString *iris_standalone_status(void) {
@@ -1205,28 +1131,17 @@ static BOOL g_lastInstLoot = NO;
     CGFloat sh = g_espView.bounds.size.height;
 
     void *match = fn_CurrentMatch();
-    g_diagMatch = (match != NULL);
+    g_diagMatch = is_valid_ptr(match);
     void *local = fn_CurrentLocalPlayer ? fn_CurrentLocalPlayer() : NULL;
+    if (!is_valid_ptr(local)) local = NULL;
     void *players[100];
-    int pCount = collect_players_from_match(match, players, 100);
-    if (pCount == 0 && fn_FindObjectsOfType && g_playerSysType) {
+    int pCount = 0;
+    if (g_diagMatch) {
         static int s_findTick = 0;
         static void *s_cachedPlayers[100];
         static int s_cachedCount = 0;
         if (s_findTick++ % 15 == 0) {
-            s_cachedCount = 0;
-            void *arr = fn_FindObjectsOfType(g_playerSysType);
-            if (arr && (uintptr_t)arr > 0x100000) {
-                int32_t arrLen = *(int32_t *)((uint8_t *)arr + 0x18);
-                if (arrLen > 0 && arrLen <= 120) {
-                    void **elems = (void **)((uint8_t *)arr + 0x20);
-                    for (int i = 0; i < arrLen && s_cachedCount < 100; i++) {
-                        if (elems[i] && (uintptr_t)elems[i] > 0x100000) {
-                            s_cachedPlayers[s_cachedCount++] = elems[i];
-                        }
-                    }
-                }
-            }
+            s_cachedCount = collect_players_safe(s_cachedPlayers, 100);
         }
         if (s_cachedCount > 0) {
             memcpy(players, s_cachedPlayers, (size_t)s_cachedCount * sizeof(void *));
