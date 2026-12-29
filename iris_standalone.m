@@ -362,12 +362,18 @@ static inline BOOL is_valid_ptr(const void *p) {
     return v > 0x100000000ULL && v < 0x800000000000ULL && (v & 7) == 0;
 }
 
+static inline BOOL is_unity_alive(const void *obj) {
+    if (!is_valid_ptr(obj)) return NO;
+    void *cached = *(void **)((const uint8_t *)obj + 0x10);
+    return is_valid_ptr(cached);
+}
+
 static int g_diagMatch = 0;
 static int g_diagPlayers = 0;
 static int g_diagCam = 0;
 
 static inline BOOL is_player_instance(const void *p) {
-    if (!is_valid_ptr(p) || !p_il2cpp_object_get_class) return NO;
+    if (!is_unity_alive(p) || !p_il2cpp_object_get_class) return NO;
     void *c = p_il2cpp_object_get_class((void *)p);
     while (c) {
         if (c == g_clsPlayer) return YES;
@@ -465,9 +471,9 @@ static int collect_players_safe(void *match, void **outPlayers, int maxPlayers, 
 
 static void *resolve_camera_safe(void) {
     void *cam = fn_CameraMain ? fn_CameraMain() : NULL;
-    if (is_valid_ptr(cam)) return cam;
+    if (is_unity_alive(cam)) return cam;
     cam = fn_CameraCurrent ? fn_CameraCurrent() : NULL;
-    if (is_valid_ptr(cam)) return cam;
+    if (is_unity_alive(cam)) return cam;
     if (g_mFindObjectsOfType && g_camSysType && p_il2cpp_runtime_invoke && p_il2cpp_object_get_class) {
         void *args[1] = { g_camSysType };
         void *exc = NULL;
@@ -478,7 +484,7 @@ static void *resolve_camera_safe(void) {
                 void **elems = (void **)((uint8_t *)arr + 0x20);
                 for (int i = 0; i < arrLen; i++) {
                     void *c = elems[i];
-                    if (is_valid_ptr(c) && p_il2cpp_object_get_class(c) == g_clsCam) {
+                    if (is_unity_alive(c) && p_il2cpp_object_get_class(c) == g_clsCam) {
                         return c;
                     }
                 }
@@ -1007,36 +1013,43 @@ static void iris_antiban_init(void) {
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
+        self.layer.drawsAsynchronously = YES;
+
+        NSDictionary *noAnim = @{@"path": [NSNull null], @"hidden": [NSNull null], @"strokeColor": [NSNull null], @"fillColor": [NSNull null], @"lineWidth": [NSNull null]};
 
         _lineLayer = [CAShapeLayer layer];
         _lineLayer.fillColor = [UIColor clearColor].CGColor;
         _lineLayer.lineWidth = 1.2;
+        _lineLayer.actions = noAnim;
         [self.layer addSublayer:_lineLayer];
 
         _boxLayer = [CAShapeLayer layer];
         _boxLayer.fillColor = [UIColor clearColor].CGColor;
         _boxLayer.lineWidth = 1.4;
+        _boxLayer.actions = noAnim;
         [self.layer addSublayer:_boxLayer];
 
         _boxInvLayer = [CAShapeLayer layer];
         _boxInvLayer.fillColor = [UIColor clearColor].CGColor;
         _boxInvLayer.lineWidth = 1.4;
+        _boxInvLayer.actions = noAnim;
         [self.layer addSublayer:_boxInvLayer];
 
         _boneLayer = [CAShapeLayer layer];
         _boneLayer.fillColor = [UIColor clearColor].CGColor;
+        _boneLayer.actions = noAnim;
         [self.layer addSublayer:_boneLayer];
 
         _boneInvLayer = [CAShapeLayer layer];
         _boneInvLayer.fillColor = [UIColor clearColor].CGColor;
+        _boneInvLayer.actions = noAnim;
         [self.layer addSublayer:_boneInvLayer];
 
         _hpBgLayer = [CAShapeLayer layer];
         _hpBgLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.65].CGColor;
-        _hpBgLayer.actions = @{@"path": [NSNull null], @"hidden": [NSNull null]};
+        _hpBgLayer.actions = noAnim;
         [self.layer addSublayer:_hpBgLayer];
 
-        NSDictionary *noAnim = @{@"path": [NSNull null], @"hidden": [NSNull null]};
         _hpGreenLayer = [CAShapeLayer layer];
         _hpGreenLayer.fillColor = [UIColor colorWithRed:0.15f green:0.92f blue:0.28f alpha:1.0f].CGColor;
         _hpGreenLayer.actions = noAnim;
@@ -1055,6 +1068,7 @@ static void iris_antiban_init(void) {
         _fovLayer = [CAShapeLayer layer];
         _fovLayer.fillColor = [UIColor clearColor].CGColor;
         _fovLayer.lineWidth = 1.2;
+        _fovLayer.actions = noAnim;
         [self.layer addSublayer:_fovLayer];
 
         _hpFillPool = [NSMutableArray arrayWithCapacity:32];
@@ -1090,10 +1104,6 @@ static void iris_antiban_init(void) {
         t.contentsScale = scale;
         t.alignmentMode = kCAAlignmentCenter;
         t.truncationMode = kCATruncationEnd;
-        t.shadowColor = [UIColor blackColor].CGColor;
-        t.shadowOffset = CGSizeMake(0, 1);
-        t.shadowOpacity = 0.85f;
-        t.shadowRadius = 1.0f;
         t.hidden = YES;
         [self.layer addSublayer:t];
         [_textPool addObject:t];
@@ -1185,7 +1195,7 @@ static Quat quat_slerp(Quat a, Quat b, float t) {
 }
 
 static BOOL get_tf_pos(void *tf, Vec3 *out) {
-    if (!tf || !fn_TransformGetPosInjected) return NO;
+    if (!is_unity_alive(tf) || !fn_TransformGetPosInjected) return NO;
     fn_TransformGetPosInjected(tf, out);
     return isfinite(out->x) && isfinite(out->y) && isfinite(out->z);
 }
@@ -1598,9 +1608,9 @@ static BOOL g_lastInstLoot = NO;
                 }
 
                 CATextLayer *tl = [g_espView textLayerAtIndex:usedTextLayers++];
-                tl.hidden = NO;
-                tl.string = labelStr;
-                tl.fontSize = textSize;
+                if (tl.hidden) tl.hidden = NO;
+                if (![tl.string isEqual:labelStr]) tl.string = labelStr;
+                if (tl.fontSize != textSize) tl.fontSize = textSize;
                 tl.foregroundColor = textColor.CGColor;
                 CGFloat lblW = 180.0;
                 CGFloat lblH = textSize + 6.0;
@@ -1714,14 +1724,17 @@ static BOOL g_lastInstLoot = NO;
                 __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
             }
         } else {
-            if (aimSmooth > 0.01f && aimSmooth < 0.99f && fn_GetAimRotation) {
+            if (aimSmooth > 0.01f && aimSmooth < 0.85f && fn_GetAimRotation) {
                 Quat curQ = fn_GetAimRotation(local);
                 targetQ = quat_slerp(curQ, targetQ, aimSmooth);
             }
             g_hookAimLocal = local;
             g_hookAimQuat = targetQ;
-            __atomic_store_n(&g_hookAimPending, YES, __ATOMIC_RELEASE);
-            fn_SetAimRotation(local, targetQ, NO);
+            __atomic_store_n(&g_hookAimPending, 1, __ATOMIC_RELEASE);
+            if (is_unity_alive(local)) {
+                *(Quat *)((uint8_t *)local + 0x68c) = targetQ;
+                fn_SetAimRotation(local, targetQ, NO);
+            }
         }
     } else if (g_cfgShadow[0x5f1a58] && local && fn_SetAimRotation) {
         __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
