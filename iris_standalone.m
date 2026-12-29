@@ -113,6 +113,10 @@ static BOOL  (*p_il2cpp_method_is_instance)(void *method) = NULL;
 static BOOL g_il2cppReady = NO;
 static void *g_clsPlayer = NULL;
 static void *g_playerSysType = NULL;
+static void *g_clsPlayerMgr = NULL;
+static void *(*fn_GetMergedPlayers)(void *mgr) = NULL;
+static void *g_clsCam = NULL;
+static void *g_camSysType = NULL;
 static void *g_mFindObjectsOfType = NULL;
 static void *(*fn_CurrentMatch)(void) = NULL;
 static void *(*fn_CurrentLocalPlayer)(void) = NULL;
@@ -153,6 +157,7 @@ static void  (*fn_DoAutoPickUp)(void) = NULL;
 static void *(*fn_CameraMain)(void) = NULL;
 static void  (*fn_WorldToScreenInjected)(void *cam, Vec3 *pos, int eye, Vec3 *out) = NULL;
 static void  (*fn_CameraSetAspect)(void *cam, float aspect) = NULL;
+static void *(*fn_CameraCurrent)(void) = NULL;
 static int   (*fn_ScreenGetWidth)(void) = NULL;
 static int   (*fn_ScreenGetHeight)(void) = NULL;
 static void  (*fn_TransformGetPosInjected)(void *tf, Vec3 *out) = NULL;
@@ -241,9 +246,16 @@ static BOOL resolve_il2cpp(void) {
 
     if (!clsFacade || !clsPlayer || !clsCam || !clsTf) return NO;
     g_clsPlayer = clsPlayer;
+    g_clsCam = clsCam;
+    g_clsPlayerMgr = find_class_in_domain("COW.GamePlay", "HGLGCJPLLHH");
+    if (g_clsPlayerMgr) {
+        fn_GetMergedPlayers = method_ptr(g_clsPlayerMgr, "ICECFHAFBJC", 0);
+    }
     if (p_il2cpp_class_get_type && p_il2cpp_type_get_object) {
         void *t = p_il2cpp_class_get_type(clsPlayer);
         if (t) g_playerSysType = p_il2cpp_type_get_object(t);
+        void *ct = p_il2cpp_class_get_type(clsCam);
+        if (ct) g_camSysType = p_il2cpp_type_get_object(ct);
     }
     if (clsObj) {
         g_mFindObjectsOfType = p_il2cpp_class_get_method_from_name(clsObj, "FindObjectsOfType", 1);
@@ -257,8 +269,8 @@ static BOOL resolve_il2cpp(void) {
     fn_RootTF               = method_ptr(clsPlayer, "RootTF", 0);
     fn_GetLHandTF           = method_ptr(clsPlayer, "get_LeftHandTF", 0);
     fn_GetRHandTF           = method_ptr(clsPlayer, "get_RightHandTF", 0);
-    fn_GetLAnkleTF          = method_ptr(clsPlayer, "get_LeftAnkleTF", 0);
-    fn_GetRAnkleTF          = method_ptr(clsPlayer, "get_RightAnkleTF", 0);
+    fn_GetLAnkleTF          = method_ptr(clsPlayer, "GetLeftAnkleTF", 0);
+    fn_GetRAnkleTF          = method_ptr(clsPlayer, "GetRightAnkleTF", 0);
 
     fn_GetCurHP             = method_ptr(clsPlayer, "get_CurHP", 0);
     fn_GetMaxHP             = method_ptr(clsPlayer, "get_MaxHP", 0);
@@ -291,6 +303,7 @@ static BOOL resolve_il2cpp(void) {
     }
 
     fn_CameraMain           = method_ptr(clsCam, "get_main", 0);
+    fn_CameraCurrent        = method_ptr(clsCam, "get_current", 0);
     fn_WorldToScreenInjected = method_ptr(clsCam, "WorldToScreenPoint_Injected", 3);
     fn_CameraSetAspect      = method_ptr(clsCam, "set_aspect", 1);
     if (clsScreen) {
@@ -331,7 +344,35 @@ static inline BOOL is_player_instance(const void *p) {
     return NO;
 }
 
-static int collect_players_safe(void **outPlayers, int maxPlayers) {
+static int collect_players_from_list(void *listObj, void **outPlayers, int maxPlayers) {
+    if (!is_valid_ptr(listObj)) return 0;
+    void *items = *(void **)((uint8_t *)listObj + 0x10);
+    int32_t size = *(int32_t *)((uint8_t *)listObj + 0x18);
+    if (!is_valid_ptr(items) || size <= 0 || size > 256) return 0;
+    void **elems = (void **)((uint8_t *)items + 0x20);
+    int n = 0;
+    for (int i = 0; i < size && n < maxPlayers; i++) {
+        void *p = elems[i];
+        if (is_player_instance(p)) {
+            outPlayers[n++] = p;
+        }
+    }
+    return n;
+}
+
+static int collect_players_safe(void *match, void **outPlayers, int maxPlayers) {
+    if (is_valid_ptr(match) && g_clsPlayerMgr && fn_GetMergedPlayers && p_il2cpp_object_get_class) {
+        for (uintptr_t off = 0x10; off <= 0x200; off += 8) {
+            void *cand = *(void **)((uint8_t *)match + off);
+            if (!is_valid_ptr(cand)) continue;
+            if (p_il2cpp_object_get_class(cand) == g_clsPlayerMgr) {
+                void *listObj = fn_GetMergedPlayers(cand);
+                int n = collect_players_from_list(listObj, outPlayers, maxPlayers);
+                if (n > 0) return n;
+                break;
+            }
+        }
+    }
     if (!g_mFindObjectsOfType || !g_playerSysType || !p_il2cpp_runtime_invoke || !p_il2cpp_object_get_class) return 0;
     void *args[1] = { g_playerSysType };
     void *exc = NULL;
@@ -348,6 +389,31 @@ static int collect_players_safe(void **outPlayers, int maxPlayers) {
         }
     }
     return n;
+}
+
+static void *resolve_camera_safe(void) {
+    void *cam = fn_CameraMain ? fn_CameraMain() : NULL;
+    if (is_valid_ptr(cam)) return cam;
+    cam = fn_CameraCurrent ? fn_CameraCurrent() : NULL;
+    if (is_valid_ptr(cam)) return cam;
+    if (g_mFindObjectsOfType && g_camSysType && p_il2cpp_runtime_invoke && p_il2cpp_object_get_class) {
+        void *args[1] = { g_camSysType };
+        void *exc = NULL;
+        void *arr = p_il2cpp_runtime_invoke(g_mFindObjectsOfType, NULL, args, &exc);
+        if (!exc && is_valid_ptr(arr)) {
+            int32_t arrLen = *(int32_t *)((uint8_t *)arr + 0x18);
+            if (arrLen > 0 && arrLen <= 64) {
+                void **elems = (void **)((uint8_t *)arr + 0x20);
+                for (int i = 0; i < arrLen; i++) {
+                    void *c = elems[i];
+                    if (is_valid_ptr(c) && p_il2cpp_object_get_class(c) == g_clsCam) {
+                        return c;
+                    }
+                }
+            }
+        }
+    }
+    return NULL;
 }
 
 NSString *iris_standalone_status(void) {
@@ -1129,10 +1195,9 @@ static BOOL g_lastInstLoot = NO;
             g_lastNoFog = NO;
         }
     }
-    void *cam = fn_CameraMain();
+    void *cam = resolve_camera_safe();
     g_diagCam = (cam != NULL);
-    if (!cam) return;
-    if (fn_CameraSetAspect && g_cfgShadow[0x5f1a53]) {
+    if (cam && fn_CameraSetAspect && g_cfgShadow[0x5f1a53]) {
         float ratio = *(float *)(g_cfgShadow + 0x5f1a54);
         if (ratio >= 1.0f && ratio <= 2.5f) fn_CameraSetAspect(cam, ratio);
     }
@@ -1151,7 +1216,7 @@ static BOOL g_lastInstLoot = NO;
         static void *s_cachedPlayers[100];
         static int s_cachedCount = 0;
         if (s_findTick++ % 15 == 0) {
-            s_cachedCount = collect_players_safe(s_cachedPlayers, 100);
+            s_cachedCount = collect_players_safe(match, s_cachedPlayers, 100);
         }
         if (s_cachedCount > 0) {
             memcpy(players, s_cachedPlayers, (size_t)s_cachedCount * sizeof(void *));
@@ -1207,6 +1272,8 @@ static BOOL g_lastInstLoot = NO;
     if (instLootOn && fn_DoAutoPickUp && (++lootTick % 10 == 0)) {
         fn_DoAutoPickUp();
     }
+
+    if (!cam) return;
 
     BOOL espOn = g_cfgShadow[0x5f19a8] != 0;
     BOOL espBox = g_cfgShadow[0x5f19aa] != 0;
