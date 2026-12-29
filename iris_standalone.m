@@ -202,15 +202,24 @@ static void *uf_dlsym(void *ufHandle, const char *sym) {
 }
 
 static void (*orig_MJG_LateUpdate)(void *self, void *methodInfo) = NULL;
+static Quat (*orig_GetAimRotation)(void *player, void *methodInfo) = NULL;
 static volatile int g_hookAimPending = 0;
 static void * volatile g_hookAimLocal = NULL;
 static Quat g_hookAimQuat = {0, 0, 0, 1};
 
 static void hook_MJG_LateUpdate(void *self, void *methodInfo) {
     if (orig_MJG_LateUpdate) orig_MJG_LateUpdate(self, methodInfo);
-    if (__atomic_load_n(&g_hookAimPending, __ATOMIC_ACQUIRE) && g_hookAimLocal && fn_SetAimRotation) {
+    if (__atomic_load_n(&g_hookAimPending, __ATOMIC_ACQUIRE) && is_unity_alive(g_hookAimLocal) && fn_SetAimRotation) {
+        *(Quat *)((uint8_t *)g_hookAimLocal + 0x68c) = g_hookAimQuat;
         fn_SetAimRotation(g_hookAimLocal, g_hookAimQuat, NO);
     }
+}
+
+static Quat hook_GetAimRotation(void *player, void *methodInfo) {
+    if (__atomic_load_n(&g_hookAimPending, __ATOMIC_ACQUIRE) && player && player == g_hookAimLocal) {
+        return g_hookAimQuat;
+    }
+    return orig_GetAimRotation ? orig_GetAimRotation(player, methodInfo) : (Quat){0, 0, 0, 1};
 }
 
 static BOOL resolve_il2cpp(void) {
@@ -315,6 +324,13 @@ static BOOL resolve_il2cpp(void) {
     fn_IsFiring             = method_ptr(clsPlayer, "IsFiring", 0);
     fn_GetIsSighting        = method_ptr(clsPlayer, "get_IsSighting", 0);
     fn_GetAimRotation       = method_ptr(clsPlayer, "GetAimRotation", 0);
+    if (!orig_GetAimRotation && p_il2cpp_class_get_method_from_name) {
+        void *mGetAim = p_il2cpp_class_get_method_from_name(clsPlayer, "GetAimRotation", 0);
+        if (mGetAim && *(void **)mGetAim && *(void **)mGetAim != (void *)hook_GetAimRotation) {
+            orig_GetAimRotation = (Quat (*)(void *, void *))(*(void **)mGetAim);
+            *(void **)mGetAim = (void *)hook_GetAimRotation;
+        }
+    }
     fn_SetAimRotation       = method_ptr(clsPlayer, "SetAimRotation", 2);
     fn_GetAttributes        = method_ptr(clsPlayer, "get_Attributes", 0);
 
@@ -398,7 +414,7 @@ static int collect_players_from_list(void *listObj, void **outPlayers, int maxPl
     return n;
 }
 
-static int collect_players_from_dict(void *dictObj, void **outPlayers, int maxPlayers) {
+static int collect_players_from_dict_stride(void *dictObj, size_t stride, size_t valOff, void **outPlayers, int maxPlayers) {
     if (!is_valid_ptr(dictObj)) return 0;
     void *entries = *(void **)((uint8_t *)dictObj + 0x18);
     int32_t count = *(int32_t *)((uint8_t *)dictObj + 0x20);
@@ -409,10 +425,10 @@ static int collect_players_from_dict(void *dictObj, void **outPlayers, int maxPl
     uint8_t *base = (uint8_t *)entries + 0x20;
     int n = 0;
     for (int i = 0; i < count && n < maxPlayers; i++) {
-        uint8_t *ent = base + (size_t)i * 0x18;
+        uint8_t *ent = base + (size_t)i * stride;
         int32_t hashCode = *(int32_t *)(ent + 0x00);
         if (hashCode < 0) continue;
-        void *p = *(void **)(ent + 0x10);
+        void *p = *(void **)(ent + valOff);
         if (!is_player_instance(p)) continue;
         BOOL dup = NO;
         for (int j = 0; j < n; j++) {
@@ -421,6 +437,12 @@ static int collect_players_from_dict(void *dictObj, void **outPlayers, int maxPl
         if (!dup) outPlayers[n++] = p;
     }
     return n;
+}
+
+static int collect_players_from_dict(void *dictObj, void **outPlayers, int maxPlayers) {
+    int n = collect_players_from_dict_stride(dictObj, 0x28, 0x20, outPlayers, maxPlayers);
+    if (n > 0) return n;
+    return collect_players_from_dict_stride(dictObj, 0x18, 0x10, outPlayers, maxPlayers);
 }
 
 static int collect_players_safe(void *match, void **outPlayers, int maxPlayers, BOOL allowFallback) {
@@ -432,8 +454,7 @@ static int collect_players_safe(void *match, void **outPlayers, int maxPlayers, 
             if (p_il2cpp_object_get_class(cand) == g_clsPlayerMgr) {
                 void *d1 = *(void **)((uint8_t *)cand + 0x128);
                 void *d2 = *(void **)((uint8_t *)cand + 0x140);
-                int n1 = collect_players_from_dict(d1, outPlayers, maxPlayers);
-                n = n1;
+                n = collect_players_from_dict(d1, outPlayers, maxPlayers);
                 if (n < maxPlayers) {
                     void *tmp[100];
                     int n2 = collect_players_from_dict(d2, tmp, 100);
@@ -444,6 +465,9 @@ static int collect_players_safe(void *match, void **outPlayers, int maxPlayers, 
                         }
                         if (!dup) outPlayers[n++] = tmp[i];
                     }
+                }
+                if (n == 0 && fn_GetMergedPlayers) {
+                    n = collect_players_from_list(fn_GetMergedPlayers(cand), outPlayers, maxPlayers);
                 }
                 break;
             }
@@ -986,22 +1010,26 @@ static void iris_antiban_init(void) {
 
 #pragma mark - Standalone ESP Overlay & Frame Loop
 
+typedef struct {
+    CGRect boxRect;
+    CGPoint headS;
+    CGPoint hipS;
+    CGPoint limbs[4];
+    BOOL hasHip;
+    BOOL hasLimbs[4];
+    BOOL isVis;
+    float hpRatio;
+    char label[64];
+} IrisEspItem;
+
+static IrisEspItem g_espItems[48];
+static int g_espItemCount = 0;
+static BOOL g_drawEsp = NO, g_drawBox = NO, g_drawLine = NO, g_drawBone = NO, g_drawHp = NO, g_drawText = NO, g_drawFov = NO;
+static float g_drawBoneThick = 1.5f, g_drawTextSize = 12.0f, g_drawFovRadius = 160.0f;
+static float g_colLine[4], g_colBox[4], g_colBoxInv[4], g_colBone[4], g_colBoneInv[4], g_colText[4], g_colFov[4];
+
 @interface IrisEspView : UIView
-@property (nonatomic, strong) CAShapeLayer *boxLayer;
-@property (nonatomic, strong) CAShapeLayer *boxInvLayer;
-@property (nonatomic, strong) CAShapeLayer *lineLayer;
-@property (nonatomic, strong) CAShapeLayer *boneLayer;
-@property (nonatomic, strong) CAShapeLayer *boneInvLayer;
-@property (nonatomic, strong) CAShapeLayer *hpBgLayer;
-@property (nonatomic, strong) CAShapeLayer *hpGreenLayer;
-@property (nonatomic, strong) CAShapeLayer *hpYellowLayer;
-@property (nonatomic, strong) CAShapeLayer *hpRedLayer;
-@property (nonatomic, strong) CAShapeLayer *fovLayer;
 @property (nonatomic, strong) UILabel *counterLbl;
-@property (nonatomic, strong) NSMutableArray<CAShapeLayer *> *hpFillPool;
-@property (nonatomic, strong) NSMutableArray<CATextLayer *> *textPool;
-- (CAShapeLayer *)hpFillLayerAtIndex:(NSUInteger)idx;
-- (CATextLayer *)textLayerAtIndex:(NSUInteger)idx;
 @end
 
 @implementation IrisEspView
@@ -1013,66 +1041,9 @@ static void iris_antiban_init(void) {
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
-        self.layer.drawsAsynchronously = YES;
-
-        NSDictionary *noAnim = @{@"path": [NSNull null], @"hidden": [NSNull null], @"strokeColor": [NSNull null], @"fillColor": [NSNull null], @"lineWidth": [NSNull null]};
-
-        _lineLayer = [CAShapeLayer layer];
-        _lineLayer.fillColor = [UIColor clearColor].CGColor;
-        _lineLayer.lineWidth = 1.2;
-        _lineLayer.actions = noAnim;
-        [self.layer addSublayer:_lineLayer];
-
-        _boxLayer = [CAShapeLayer layer];
-        _boxLayer.fillColor = [UIColor clearColor].CGColor;
-        _boxLayer.lineWidth = 1.4;
-        _boxLayer.actions = noAnim;
-        [self.layer addSublayer:_boxLayer];
-
-        _boxInvLayer = [CAShapeLayer layer];
-        _boxInvLayer.fillColor = [UIColor clearColor].CGColor;
-        _boxInvLayer.lineWidth = 1.4;
-        _boxInvLayer.actions = noAnim;
-        [self.layer addSublayer:_boxInvLayer];
-
-        _boneLayer = [CAShapeLayer layer];
-        _boneLayer.fillColor = [UIColor clearColor].CGColor;
-        _boneLayer.actions = noAnim;
-        [self.layer addSublayer:_boneLayer];
-
-        _boneInvLayer = [CAShapeLayer layer];
-        _boneInvLayer.fillColor = [UIColor clearColor].CGColor;
-        _boneInvLayer.actions = noAnim;
-        [self.layer addSublayer:_boneInvLayer];
-
-        _hpBgLayer = [CAShapeLayer layer];
-        _hpBgLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.65].CGColor;
-        _hpBgLayer.actions = noAnim;
-        [self.layer addSublayer:_hpBgLayer];
-
-        _hpGreenLayer = [CAShapeLayer layer];
-        _hpGreenLayer.fillColor = [UIColor colorWithRed:0.15f green:0.92f blue:0.28f alpha:1.0f].CGColor;
-        _hpGreenLayer.actions = noAnim;
-        [self.layer addSublayer:_hpGreenLayer];
-
-        _hpYellowLayer = [CAShapeLayer layer];
-        _hpYellowLayer.fillColor = [UIColor colorWithRed:0.98f green:0.80f blue:0.12f alpha:1.0f].CGColor;
-        _hpYellowLayer.actions = noAnim;
-        [self.layer addSublayer:_hpYellowLayer];
-
-        _hpRedLayer = [CAShapeLayer layer];
-        _hpRedLayer.fillColor = [UIColor colorWithRed:0.95f green:0.22f blue:0.22f alpha:1.0f].CGColor;
-        _hpRedLayer.actions = noAnim;
-        [self.layer addSublayer:_hpRedLayer];
-
-        _fovLayer = [CAShapeLayer layer];
-        _fovLayer.fillColor = [UIColor clearColor].CGColor;
-        _fovLayer.lineWidth = 1.2;
-        _fovLayer.actions = noAnim;
-        [self.layer addSublayer:_fovLayer];
-
-        _hpFillPool = [NSMutableArray arrayWithCapacity:32];
-        _textPool = [NSMutableArray arrayWithCapacity:32];
+        self.opaque = NO;
+        self.clearsContextBeforeDrawing = YES;
+        self.contentMode = UIViewContentModeRedraw;
 
         _counterLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, frame.size.width, 30)];
         _counterLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -1084,31 +1055,92 @@ static void iris_antiban_init(void) {
     return self;
 }
 
-- (CAShapeLayer *)hpFillLayerAtIndex:(NSUInteger)idx {
-    while (_hpFillPool.count <= idx) {
-        CAShapeLayer *l = [CAShapeLayer layer];
-        l.actions = @{@"path": [NSNull null], @"hidden": [NSNull null], @"fillColor": [NSNull null], @"bounds": [NSNull null], @"position": [NSNull null]};
-        l.hidden = YES;
-        [self.layer addSublayer:l];
-        [_hpFillPool addObject:l];
-    }
-    return _hpFillPool[idx];
-}
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
 
-- (CATextLayer *)textLayerAtIndex:(NSUInteger)idx {
-    CGFloat scale = [UIScreen mainScreen].scale;
-    if (scale <= 0) scale = 1.0;
-    while (_textPool.count <= idx) {
-        CATextLayer *t = [CATextLayer layer];
-        t.actions = @{@"string": [NSNull null], @"hidden": [NSNull null], @"frame": [NSNull null], @"bounds": [NSNull null], @"position": [NSNull null], @"foregroundColor": [NSNull null]};
-        t.contentsScale = scale;
-        t.alignmentMode = kCAAlignmentCenter;
-        t.truncationMode = kCATruncationEnd;
-        t.hidden = YES;
-        [self.layer addSublayer:t];
-        [_textPool addObject:t];
+    if (g_drawEsp && g_espItemCount > 0) {
+        if (g_drawLine) {
+            CGContextSetRGBStrokeColor(ctx, g_colLine[0], g_colLine[1], g_colLine[2], g_colLine[3]);
+            CGContextSetLineWidth(ctx, 1.2f);
+            CGFloat midX = rect.size.width * 0.5f;
+            CGContextBeginPath(ctx);
+            for (int i = 0; i < g_espItemCount; i++) {
+                CGContextMoveToPoint(ctx, midX, 0);
+                CGContextAddLineToPoint(ctx, g_espItems[i].headS.x, g_espItems[i].headS.y);
+            }
+            CGContextStrokePath(ctx);
+        }
+        if (g_drawBox) {
+            CGContextSetLineWidth(ctx, 1.4f);
+            CGContextSetRGBStrokeColor(ctx, g_colBox[0], g_colBox[1], g_colBox[2], g_colBox[3]);
+            for (int i = 0; i < g_espItemCount; i++) {
+                if (g_espItems[i].isVis) CGContextStrokeRect(ctx, g_espItems[i].boxRect);
+            }
+            CGContextSetRGBStrokeColor(ctx, g_colBoxInv[0], g_colBoxInv[1], g_colBoxInv[2], g_colBoxInv[3]);
+            for (int i = 0; i < g_espItemCount; i++) {
+                if (!g_espItems[i].isVis) CGContextStrokeRect(ctx, g_espItems[i].boxRect);
+            }
+        }
+        if (g_drawBone) {
+            CGContextSetLineWidth(ctx, g_drawBoneThick);
+            for (int pass = 0; pass < 2; pass++) {
+                const float *bc = (pass == 0) ? g_colBone : g_colBoneInv;
+                CGContextSetRGBStrokeColor(ctx, bc[0], bc[1], bc[2], bc[3]);
+                CGContextBeginPath(ctx);
+                for (int i = 0; i < g_espItemCount; i++) {
+                    IrisEspItem *it = &g_espItems[i];
+                    if ((pass == 0) != it->isVis || !it->hasHip) continue;
+                    CGContextMoveToPoint(ctx, it->headS.x, it->headS.y);
+                    CGContextAddLineToPoint(ctx, it->hipS.x, it->hipS.y);
+                    for (int l = 0; l < 4; l++) {
+                        if (it->hasLimbs[l]) {
+                            CGContextMoveToPoint(ctx, it->hipS.x, it->hipS.y);
+                            CGContextAddLineToPoint(ctx, it->limbs[l].x, it->limbs[l].y);
+                        }
+                    }
+                }
+                CGContextStrokePath(ctx);
+            }
+        }
+        if (g_drawHp) {
+            for (int i = 0; i < g_espItemCount; i++) {
+                CGRect b = g_espItems[i].boxRect;
+                float r = g_espItems[i].hpRatio;
+                CGFloat barX = b.origin.x - 5.5;
+                CGFloat barW = 3.0;
+                CGContextSetRGBFillColor(ctx, 0.0f, 0.0f, 0.0f, 0.65f);
+                CGContextFillRect(ctx, CGRectMake(barX - 0.5, b.origin.y - 0.5, barW + 1.0, b.size.height + 1.0));
+                if (r > 0.6f) CGContextSetRGBFillColor(ctx, 0.15f, 0.92f, 0.28f, 1.0f);
+                else if (r > 0.3f) CGContextSetRGBFillColor(ctx, 0.98f, 0.80f, 0.12f, 1.0f);
+                else CGContextSetRGBFillColor(ctx, 0.95f, 0.22f, 0.22f, 1.0f);
+                CGFloat fh = b.size.height * r;
+                CGContextFillRect(ctx, CGRectMake(barX, b.origin.y + (b.size.height - fh), barW, fh));
+            }
+        }
+        if (g_drawText) {
+            UIColor *tc = [UIColor colorWithRed:g_colText[0] green:g_colText[1] blue:g_colText[2] alpha:g_colText[3]];
+            NSDictionary *attrs = @{
+                NSFontAttributeName: [UIFont boldSystemFontOfSize:g_drawTextSize],
+                NSForegroundColorAttributeName: tc
+            };
+            for (int i = 0; i < g_espItemCount; i++) {
+                if (!g_espItems[i].label[0]) continue;
+                NSString *str = [NSString stringWithUTF8String:g_espItems[i].label];
+                if (!str) continue;
+                CGSize sz = [str sizeWithAttributes:attrs];
+                CGRect b = g_espItems[i].boxRect;
+                [str drawAtPoint:CGPointMake(b.origin.x + b.size.width * 0.5 - sz.width * 0.5, b.origin.y - sz.height - 2.0) withAttributes:attrs];
+            }
+        }
     }
-    return _textPool[idx];
+
+    if (g_drawFov && g_drawFovRadius > 1.0f) {
+        CGContextSetRGBStrokeColor(ctx, g_colFov[0], g_colFov[1], g_colFov[2], g_colFov[3]);
+        CGContextSetLineWidth(ctx, 1.2f);
+        CGFloat cx = rect.size.width * 0.5f, cy = rect.size.height * 0.5f;
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(cx - g_drawFovRadius, cy - g_drawFovRadius, g_drawFovRadius * 2.0f, g_drawFovRadius * 2.0f));
+    }
 }
 @end
 
@@ -1419,7 +1451,14 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    if (!cam) return;
+    if (!cam) {
+        g_espItemCount = 0;
+        g_drawEsp = NO;
+        g_drawFov = NO;
+        g_espView.counterLbl.hidden = YES;
+        [g_espView setNeedsDisplay];
+        return;
+    }
 
     BOOL espOn = g_cfgShadow[0x5f19a8] != 0;
     BOOL espBox = g_cfgShadow[0x5f19aa] != 0;
@@ -1468,18 +1507,8 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    UIBezierPath *boxPath     = [UIBezierPath bezierPath];
-    UIBezierPath *boxInvPath  = [UIBezierPath bezierPath];
-    UIBezierPath *linePath    = [UIBezierPath bezierPath];
-    UIBezierPath *bonePath    = [UIBezierPath bezierPath];
-    UIBezierPath *boneInvPath = [UIBezierPath bezierPath];
-    UIBezierPath *hpBgPath    = [UIBezierPath bezierPath];
-    UIBezierPath *hpGreenPath = [UIBezierPath bezierPath];
-    UIBezierPath *hpYellowPath= [UIBezierPath bezierPath];
-    UIBezierPath *hpRedPath   = [UIBezierPath bezierPath];
-
     int nearby = 0;
-    NSUInteger usedTextLayers = 0;
+    g_espItemCount = 0;
 
     void *bestTarget = NULL;
     Vec3 bestBonePos = {0, 0, 0};
@@ -1496,9 +1525,6 @@ static BOOL g_lastInstLoot = NO;
         if (!ltf && fn_RootTF) ltf = fn_RootTF(local);
         if (ltf) get_tf_pos(ltf, &camPos);
     }
-
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
 
     int localTeam = is_player_instance(local) ? *(int32_t *)((uint8_t *)local + 0x4A8) : -1;
     if (localTeam < 0 && local && fn_GetTeamIndex) localTeam = fn_GetTeamIndex(local);
@@ -1533,7 +1559,7 @@ static BOOL g_lastInstLoot = NO;
         if (!isfinite(curHP) || curHP < 0.0f) curHP = 0.0f;
         if (!isfinite(maxHP) || maxHP <= 0.0f) maxHP = 200.0f;
 
-        if (espOn) {
+        if (espOn && g_espItemCount < 48) {
             BOOL isVis = (!fn_IsVisible || fn_IsVisible(p));
             float bh = fabsf((float)(rootS.y - headS.y)) * 1.15f;
             if (bh < 8.0f) bh = 8.0f;
@@ -1541,22 +1567,18 @@ static BOOL g_lastInstLoot = NO;
             float boxX = (float)headS.x - bw * 0.5f;
             float boxY = (float)headS.y - bh * 0.1f;
 
-            if (espBox) {
-                UIBezierPath *targetBoxPath = isVis ? boxPath : boxInvPath;
-                [targetBoxPath appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(boxX, boxY, bw, bh)]];
-            }
-            if (espLine) {
-                [linePath moveToPoint:CGPointMake(sw * 0.5f, 0)];
-                [linePath addLineToPoint:headS];
-            }
+            IrisEspItem *it = &g_espItems[g_espItemCount++];
+            memset(it, 0, sizeof(*it));
+            it->boxRect = CGRectMake(boxX, boxY, bw, bh);
+            it->headS = headS;
+            it->isVis = isVis;
+            it->hpRatio = fmaxf(0.0f, fminf(1.0f, curHP / maxHP));
+
             if (espBone && fn_GetHipTF) {
                 void *hipTF = fn_GetHipTF(p);
                 Vec3 hipW = {0};
-                CGPoint hipS = {0};
-                if (hipTF && get_tf_pos(hipTF, &hipW) && w2s(cam, hipW, sw, sh, &hipS)) {
-                    UIBezierPath *targetBonePath = isVis ? bonePath : boneInvPath;
-                    [targetBonePath moveToPoint:headS];
-                    [targetBonePath addLineToPoint:hipS];
+                if (hipTF && get_tf_pos(hipTF, &hipW) && w2s(cam, hipW, sw, sh, &it->hipS)) {
+                    it->hasHip = YES;
                     void *limbTFs[4] = {
                         fn_GetLHandTF ? fn_GetLHandTF(p) : NULL,
                         fn_GetRHandTF ? fn_GetRHandTF(p) : NULL,
@@ -1565,23 +1587,11 @@ static BOOL g_lastInstLoot = NO;
                     };
                     for (int l = 0; l < 4; l++) {
                         Vec3 lw = {0};
-                        CGPoint ls = {0};
-                        if (limbTFs[l] && get_tf_pos(limbTFs[l], &lw) && w2s(cam, lw, sw, sh, &ls)) {
-                            [targetBonePath moveToPoint:hipS];
-                            [targetBonePath addLineToPoint:ls];
+                        if (limbTFs[l] && get_tf_pos(limbTFs[l], &lw) && w2s(cam, lw, sw, sh, &it->limbs[l])) {
+                            it->hasLimbs[l] = YES;
                         }
                     }
                 }
-            }
-            if (espHealth) {
-                float hpRatio = fmaxf(0.0f, fminf(1.0f, curHP / maxHP));
-                float barX = boxX - 5.5f;
-                float barW = 3.0f;
-                [hpBgPath appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(barX - 0.5f, boxY - 0.5f, barW + 1.0f, bh + 1.0f)]];
-
-                float fillH = bh * hpRatio;
-                UIBezierPath *hpTier = (hpRatio > 0.6f) ? hpGreenPath : ((hpRatio > 0.3f) ? hpYellowPath : hpRedPath);
-                [hpTier appendPath:[UIBezierPath bezierPathWithRect:CGRectMake(barX, boxY + (bh - fillH), barW, fillH)]];
             }
             if (espNick || espDist) {
                 NSString *nick = @"";
@@ -1600,21 +1610,15 @@ static BOOL g_lastInstLoot = NO;
                 }
                 NSString *labelStr = nil;
                 if (espNick && espDist) {
-                    labelStr = (nick.length > 0) ? [NSString stringWithFormat:@"%@  %.0fm", nick, dist] : [NSString stringWithFormat:@"%.0fm", dist];
+                    labelStr = (nick.length > 0) ? [NSString stringWithFormat:@"%@ %.0fm", nick, dist] : [NSString stringWithFormat:@"%.0fm", dist];
                 } else if (espNick) {
                     labelStr = (nick.length > 0) ? nick : @"Enemy";
                 } else {
                     labelStr = [NSString stringWithFormat:@"%.0fm", dist];
                 }
-
-                CATextLayer *tl = [g_espView textLayerAtIndex:usedTextLayers++];
-                if (tl.hidden) tl.hidden = NO;
-                if (![tl.string isEqual:labelStr]) tl.string = labelStr;
-                if (tl.fontSize != textSize) tl.fontSize = textSize;
-                tl.foregroundColor = textColor.CGColor;
-                CGFloat lblW = 180.0;
-                CGFloat lblH = textSize + 6.0;
-                tl.frame = CGRectMake(headS.x - lblW * 0.5, boxY - lblH - 2.0, lblW, lblH);
+                if (labelStr.UTF8String) {
+                    snprintf(it->label, sizeof(it->label), "%s", labelStr.UTF8String);
+                }
             }
         }
 
@@ -1642,70 +1646,36 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    for (NSUInteger idx = usedTextLayers; idx < g_espView.textPool.count; idx++) {
-        g_espView.textPool[idx].hidden = YES;
-    }
+    g_drawEsp = espOn;
+    g_drawBox = espBox;
+    g_drawLine = espLine;
+    g_drawBone = espBone;
+    g_drawHp = espHealth;
+    g_drawText = (espNick || espDist);
+    g_drawBoneThick = fmaxf(0.5f, *(float *)(g_cfgShadow + 0x5f19b0));
+    g_drawTextSize = textSize;
+    memcpy(g_colLine, g_cfgShadow + 0x5f19b4, 16);
+    memcpy(g_colBox, g_cfgShadow + 0x5f19d4, 16);
+    memcpy(g_colBoxInv, g_cfgShadow + 0x5f19e4, 16);
+    memcpy(g_colBone, g_cfgShadow + 0x5f19f4, 16);
+    memcpy(g_colBoneInv, g_cfgShadow + 0x5f1a04, 16);
+    memcpy(g_colText, g_cfgShadow + 0x5f1a28, 16);
 
-    if (espOn) {
-        float *lc = (float *)(g_cfgShadow + 0x5f19b4);
-        g_espView.lineLayer.strokeColor = [UIColor colorWithRed:lc[0] green:lc[1] blue:lc[2] alpha:lc[3]].CGColor;
-        g_espView.lineLayer.path = linePath.CGPath;
-
-        float *bc = (float *)(g_cfgShadow + 0x5f19d4);
-        g_espView.boxLayer.strokeColor = [UIColor colorWithRed:bc[0] green:bc[1] blue:bc[2] alpha:bc[3]].CGColor;
-        g_espView.boxLayer.path = boxPath.CGPath;
-
-        float *bic = (float *)(g_cfgShadow + 0x5f19e4);
-        g_espView.boxInvLayer.strokeColor = [UIColor colorWithRed:bic[0] green:bic[1] blue:bic[2] alpha:bic[3]].CGColor;
-        g_espView.boxInvLayer.path = boxInvPath.CGPath;
-
-        float boneThick = *(float *)(g_cfgShadow + 0x5f19b0);
-        float *sc = (float *)(g_cfgShadow + 0x5f19f4);
-        g_espView.boneLayer.strokeColor = [UIColor colorWithRed:sc[0] green:sc[1] blue:sc[2] alpha:sc[3]].CGColor;
-        g_espView.boneLayer.lineWidth = boneThick;
-        g_espView.boneLayer.path = bonePath.CGPath;
-
-        float *sic = (float *)(g_cfgShadow + 0x5f1a04);
-        g_espView.boneInvLayer.strokeColor = [UIColor colorWithRed:sic[0] green:sic[1] blue:sic[2] alpha:sic[3]].CGColor;
-        g_espView.boneInvLayer.lineWidth = boneThick;
-        g_espView.boneInvLayer.path = boneInvPath.CGPath;
-
-        g_espView.hpBgLayer.path = espHealth ? hpBgPath.CGPath : NULL;
-        g_espView.hpGreenLayer.path = espHealth ? hpGreenPath.CGPath : NULL;
-        g_espView.hpYellowLayer.path = espHealth ? hpYellowPath.CGPath : NULL;
-        g_espView.hpRedLayer.path = espHealth ? hpRedPath.CGPath : NULL;
-
-        if (g_cfgShadow[0x5f19af] && nearby > 0) {
-            float *cc = (float *)(g_cfgShadow + 0x5f1a14);
-            g_espView.counterLbl.hidden = NO;
-            g_espView.counterLbl.textColor = [UIColor colorWithRed:cc[0] green:cc[1] blue:cc[2] alpha:cc[3]];
-            g_espView.counterLbl.font = [UIFont boldSystemFontOfSize:fmaxf(10.0f, *(float *)(g_cfgShadow + 0x5f1a24))];
-            g_espView.counterLbl.text = [NSString stringWithFormat:@"%d", nearby];
-        } else {
-            g_espView.counterLbl.hidden = YES;
-        }
+    if (espOn && g_cfgShadow[0x5f19af] && nearby > 0) {
+        float *cc = (float *)(g_cfgShadow + 0x5f1a14);
+        g_espView.counterLbl.hidden = NO;
+        g_espView.counterLbl.textColor = [UIColor colorWithRed:cc[0] green:cc[1] blue:cc[2] alpha:cc[3]];
+        g_espView.counterLbl.font = [UIFont boldSystemFontOfSize:fmaxf(10.0f, *(float *)(g_cfgShadow + 0x5f1a24))];
+        g_espView.counterLbl.text = [NSString stringWithFormat:@"%d", nearby];
     } else {
-        g_espView.lineLayer.path = NULL;
-        g_espView.boxLayer.path = NULL;
-        g_espView.boxInvLayer.path = NULL;
-        g_espView.boneLayer.path = NULL;
-        g_espView.boneInvLayer.path = NULL;
-        g_espView.hpBgLayer.path = NULL;
-        g_espView.hpGreenLayer.path = NULL;
-        g_espView.hpYellowLayer.path = NULL;
-        g_espView.hpRedLayer.path = NULL;
         g_espView.counterLbl.hidden = YES;
     }
 
-    if (aimOn && g_cfgShadow[slot + 0x08]) {
-        float *fc = (float *)(g_cfgShadow + slot + 0x0c);
-        g_espView.fovLayer.strokeColor = [UIColor colorWithRed:fc[0] green:fc[1] blue:fc[2] alpha:fc[3]].CGColor;
-        g_espView.fovLayer.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(sw * 0.5f - aimFov, sh * 0.5f - aimFov, aimFov * 2.0f, aimFov * 2.0f)].CGPath;
-    } else {
-        g_espView.fovLayer.path = NULL;
-    }
+    g_drawFov = (aimOn && g_cfgShadow[slot + 0x08] != 0);
+    g_drawFovRadius = aimFov;
+    memcpy(g_colFov, g_cfgShadow + slot + 0x0c, 16);
 
-    [CATransaction commit];
+    [g_espView setNeedsDisplay];
 
     int32_t aimMethod = *(int32_t *)(g_cfgShadow + slot + 0x04); // 0=Camera, 1=Silent(snap-on-fire)
     if (bestTarget && local && fn_SetAimRotation &&
@@ -1718,10 +1688,13 @@ static BOOL g_lastInstLoot = NO;
             if (firing) {
                 g_hookAimLocal = local;
                 g_hookAimQuat = targetQ;
-                __atomic_store_n(&g_hookAimPending, YES, __ATOMIC_RELEASE);
-                fn_SetAimRotation(local, targetQ, NO);
+                __atomic_store_n(&g_hookAimPending, 1, __ATOMIC_RELEASE);
+                if (is_unity_alive(local)) {
+                    *(Quat *)((uint8_t *)local + 0x68c) = targetQ;
+                    fn_SetAimRotation(local, targetQ, NO);
+                }
             } else {
-                __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_hookAimPending, 0, __ATOMIC_RELEASE);
             }
         } else {
             if (aimSmooth > 0.01f && aimSmooth < 0.85f && fn_GetAimRotation) {
