@@ -132,6 +132,7 @@ static void *(*fn_GetRAnkleTF)(void *player) = NULL;
 static float (*fn_GetCurHP)(void *player) = NULL;
 static float (*fn_GetMaxHP)(void *player) = NULL;
 static BOOL  (*fn_GetIsDieing)(void *player) = NULL;
+static BOOL  (*fn_GetIsDead)(void *player) = NULL;
 static BOOL  (*fn_IsLocalPlayer)(void *player) = NULL;
 static BOOL  (*fn_IsLocalTeammate)(void *player) = NULL;
 static int   (*fn_GetTeamIndex)(void *player) = NULL;
@@ -278,6 +279,7 @@ static BOOL resolve_il2cpp(void) {
     fn_GetCurHP             = method_ptr(clsPlayer, "get_CurHP", 0);
     fn_GetMaxHP             = method_ptr(clsPlayer, "get_MaxHP", 0);
     fn_GetIsDieing          = method_ptr(clsPlayer, "get_IsDieing", 0);
+    fn_GetIsDead            = method_ptr(clsPlayer, "get_IsDead", 0);
     fn_IsLocalPlayer        = method_ptr(clsPlayer, "IsLocalPlayer", 0);
     fn_IsLocalTeammate      = method_ptr(clsPlayer, "IsLocalTeammate", 0);
     fn_GetTeamIndex         = method_ptr(clsPlayer, "get_TeamIndex", 0);
@@ -1402,6 +1404,7 @@ static BOOL g_lastInstLoot = NO;
         if (fn_IsLocalTeammate && fn_IsLocalTeammate(p)) continue;
         if (localTeam >= 0 && fn_GetTeamIndex && fn_GetTeamIndex(p) == localTeam) continue;
         if (fn_GetIsDieing && fn_GetIsDieing(p)) continue;
+        if (fn_GetIsDead && fn_GetIsDead(p)) continue;
         if (fn_GetIsAvatarInitialized && !fn_GetIsAvatarInitialized(p)) continue;
 
         void *headTF = fn_GetHeadTF ? fn_GetHeadTF(p) : NULL;
@@ -1511,7 +1514,7 @@ static BOOL g_lastInstLoot = NO;
             }
         }
 
-        if (aimOn && g_cfgShadow[slot + 0x01] && triggerActive && dist <= aimMaxDist) {
+        if (aimOn && g_cfgShadow[slot + 0x01] && triggerActive && curHP > 0.0f && dist >= 0.5f && dist <= aimMaxDist) {
             if (g_cfgShadow[slot + 0x1c] && fn_IsVisible && !fn_IsVisible(p)) continue;
             if (g_cfgShadow[slot + 0x1e] && fn_IsInVehicle && fn_IsInVehicle(p)) continue;
 
@@ -1597,7 +1600,10 @@ static BOOL g_lastInstLoot = NO;
 
     [CATransaction commit];
 
-    if (bestTarget && local && fn_SetAimRotation) {
+    if (bestTarget && local && fn_SetAimRotation &&
+        isfinite(bestBonePos.x) && isfinite(bestBonePos.y) && isfinite(bestBonePos.z) &&
+        fabsf(bestBonePos.x) < 10000.0f && fabsf(bestBonePos.y) < 10000.0f && fabsf(bestBonePos.z) < 10000.0f &&
+        (fabsf(bestBonePos.x) > 0.01f || fabsf(bestBonePos.y) > 0.01f || fabsf(bestBonePos.z) > 0.01f)) {
         Quat targetQ = look_rotation(camPos, bestBonePos);
         if (aimSmooth > 0.01f && aimSmooth < 0.99f && fn_GetAimRotation) {
             Quat curQ = fn_GetAimRotation(local);
