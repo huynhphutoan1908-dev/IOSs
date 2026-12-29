@@ -9,6 +9,9 @@
 #import <sys/sysctl.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <fcntl.h>
+#import <stdarg.h>
+#import <zlib.h>
 #import <errno.h>
 #import <dlfcn.h>
 #import <math.h>
@@ -323,16 +326,204 @@ static int collect_players_from_match(void *match, void **outPlayers, int maxPla
 
 #pragma mark - Anti-Ban Layer (Standalone Mach-O GOT Rebinding + ObjC Swizzle)
 
+static char g_bundleRoot[1024] = {0};
+static size_t g_bundleRootLen = 0;
+static char g_cleanRoot[1024] = {0};
+static size_t g_cleanRootLen = 0;
+static BOOL g_cleanStaged = NO;
+
 static BOOL is_hidden_path_or_dylib(const char *p) {
     if (!p) return NO;
     return (strstr(p, "iriskeygate") != NULL ||
+            strstr(p, "fluorite.zip") != NULL ||
+            strstr(p, "libFluorite") != NULL ||
             strstr(p, "libsubstrate") != NULL ||
             strstr(p, "ellekit") != NULL ||
             strstr(p, "MobileSubstrate") != NULL ||
+            strstr(p, "CydiaSubstrate") != NULL ||
+            strstr(p, "SignedByEsign") != NULL ||
             strstr(p, "/var/jb") != NULL ||
             strstr(p, "Cydia.app") != NULL ||
             strstr(p, "Sileo.app") != NULL ||
             strstr(p, "/usr/sbin/sshd") != NULL);
+}
+
+static const char *redirect_clean_path(const char *p, char *buf, size_t bufSz) {
+    if (!p || !g_cleanStaged || g_bundleRootLen == 0 || g_cleanRootLen == 0) return p;
+    if (strncmp(p, g_bundleRoot, g_bundleRootLen) != 0) return p;
+    const char *rel = p + g_bundleRootLen;
+    if (*rel == '/') rel++;
+    if (strcmp(rel, "FreeFire") == 0 ||
+        strcmp(rel, "Info.plist") == 0 ||
+        strcmp(rel, "_CodeSignature/CodeResources") == 0 ||
+        strcmp(rel, "Frameworks/DataDomeSDK.framework/DataDomeSDK") == 0 ||
+        strcmp(rel, "Frameworks/UnityFramework.framework/UnityFramework") == 0) {
+        snprintf(buf, bufSz, "%s/%s", g_cleanRoot, rel);
+        return buf;
+    }
+    return p;
+}
+
+static BOOL write_zip_entry(FILE *zf, uint32_t lfh_off, uint16_t method, uint32_t comp_sz, uint32_t uncomp_sz, NSString *dstPath) {
+    if (fseeko(zf, (off_t)lfh_off, SEEK_SET) != 0) return NO;
+    uint8_t lfh[30];
+    if (fread(lfh, 1, 30, zf) != 30 || memcmp(lfh, "PK\x03\x04", 4) != 0) return NO;
+    uint16_t nlen = *(uint16_t *)(lfh + 26);
+    uint16_t xlen = *(uint16_t *)(lfh + 28);
+    if (fseeko(zf, (off_t)(nlen + xlen), SEEK_CUR) != 0) return NO;
+
+    [[NSFileManager defaultManager] createDirectoryAtPath:[dstPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    FILE *out = fopen(dstPath.UTF8String, "wb");
+    if (!out) return NO;
+
+    BOOL ok = YES;
+    if (method == 0) {
+        uint8_t buf[65536];
+        uint32_t rem = uncomp_sz;
+        while (rem > 0) {
+            size_t chunk = rem > sizeof(buf) ? sizeof(buf) : rem;
+            if (fread(buf, 1, chunk, zf) != chunk || fwrite(buf, 1, chunk, out) != chunk) { ok = NO; break; }
+            rem -= (uint32_t)chunk;
+        }
+    } else if (method == 8) {
+        z_stream zs;
+        memset(&zs, 0, sizeof(zs));
+        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { fclose(out); return NO; }
+        uint8_t inb[65536], outb[65536];
+        uint32_t rem = comp_sz;
+        int ret = Z_OK;
+        while (rem > 0 && ret != Z_STREAM_END) {
+            size_t chunk = rem > sizeof(inb) ? sizeof(inb) : rem;
+            if (fread(inb, 1, chunk, zf) != chunk) { ok = NO; break; }
+            rem -= (uint32_t)chunk;
+            zs.next_in = inb;
+            zs.avail_in = (uInt)chunk;
+            do {
+                zs.next_out = outb;
+                zs.avail_out = sizeof(outb);
+                ret = inflate(&zs, Z_NO_FLUSH);
+                if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) { ok = NO; break; }
+                size_t have = sizeof(outb) - zs.avail_out;
+                if (have > 0 && fwrite(outb, 1, have, out) != have) { ok = NO; break; }
+            } while (zs.avail_out == 0 && ok);
+            if (!ok) break;
+        }
+        inflateEnd(&zs);
+    } else {
+        ok = NO;
+    }
+    fclose(out);
+    return ok;
+}
+
+static void iris_stage_fluorite_zip(void) {
+    NSString *bPath = [NSBundle mainBundle].bundlePath;
+    if (bPath.length > 0) {
+        strlcpy(g_bundleRoot, bPath.UTF8String, sizeof(g_bundleRoot));
+        g_bundleRootLen = strlen(g_bundleRoot);
+    }
+    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (!caches) return;
+    NSString *cleanDir = [caches stringByAppendingPathComponent:@"iris_clean"];
+    strlcpy(g_cleanRoot, cleanDir.UTF8String, sizeof(g_cleanRoot));
+    g_cleanRootLen = strlen(g_cleanRoot);
+
+    NSString *marker = [cleanDir stringByAppendingPathComponent:@".staged_v1"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:marker]) {
+        g_cleanStaged = YES;
+        return;
+    }
+    NSString *zipPath = [bPath stringByAppendingPathComponent:@"fluorite.zip"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:zipPath]) return;
+
+    FILE *zf = fopen(zipPath.UTF8String, "rb");
+    if (!zf) return;
+    fseeko(zf, 0, SEEK_END);
+    off_t fsz = ftello(zf);
+    off_t searchStart = fsz > 65557 ? fsz - 65557 : 0;
+    fseeko(zf, searchStart, SEEK_SET);
+    size_t tailSz = (size_t)(fsz - searchStart);
+    uint8_t *tail = (uint8_t *)malloc(tailSz);
+    if (!tail || fread(tail, 1, tailSz, zf) != tailSz) { free(tail); fclose(zf); return; }
+
+    off_t eocdOff = -1;
+    for (ssize_t i = (ssize_t)tailSz - 22; i >= 0; i--) {
+        if (memcmp(tail + i, "PK\x05\x06", 4) == 0) { eocdOff = i; break; }
+    }
+    if (eocdOff < 0) { free(tail); fclose(zf); return; }
+    uint32_t cdSize = *(uint32_t *)(tail + eocdOff + 12);
+    uint32_t cdOffset = *(uint32_t *)(tail + eocdOff + 16);
+    free(tail);
+
+    uint8_t *cd = (uint8_t *)malloc(cdSize);
+    if (!cd || fseeko(zf, (off_t)cdOffset, SEEK_SET) != 0 || fread(cd, 1, cdSize, zf) != cdSize) {
+        free(cd); fclose(zf); return;
+    }
+
+    const char *targets[5] = {
+        "FreeFire",
+        "Info.plist",
+        "_CodeSignature/CodeResources",
+        "Frameworks/DataDomeSDK.framework/DataDomeSDK",
+        "Frameworks/UnityFramework.framework/UnityFramework"
+    };
+    int extracted = 0;
+    uint32_t pos = 0;
+    while (pos + 46 <= cdSize) {
+        if (memcmp(cd + pos, "PK\x01\x02", 4) != 0) break;
+        uint16_t method = *(uint16_t *)(cd + pos + 10);
+        uint32_t compSz = *(uint32_t *)(cd + pos + 20);
+        uint32_t uncompSz = *(uint32_t *)(cd + pos + 24);
+        uint16_t nlen = *(uint16_t *)(cd + pos + 28);
+        uint16_t xlen = *(uint16_t *)(cd + pos + 30);
+        uint16_t clen = *(uint16_t *)(cd + pos + 32);
+        uint32_t lfhOff = *(uint32_t *)(cd + pos + 42);
+        if (pos + 46 + nlen <= cdSize) {
+            char nameBuf[512];
+            size_t copyLen = nlen < sizeof(nameBuf) - 1 ? nlen : sizeof(nameBuf) - 1;
+            memcpy(nameBuf, cd + pos + 46, copyLen);
+            nameBuf[copyLen] = '\0';
+            for (int t = 0; t < 5; t++) {
+                if (strcmp(nameBuf, targets[t]) == 0) {
+                    NSString *dst = [cleanDir stringByAppendingPathComponent:[NSString stringWithUTF8String:targets[t]]];
+                    if (write_zip_entry(zf, lfhOff, method, compSz, uncompSz, dst)) extracted++;
+                    break;
+                }
+            }
+        }
+        pos += 46 + nlen + xlen + clen;
+    }
+    free(cd);
+    fclose(zf);
+
+    if (extracted == 5) {
+        [@"1" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        g_cleanStaged = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIWindow *w = nil;
+            for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]]) {
+                    w = ((UIWindowScene *)s).windows.firstObject;
+                    if (w) break;
+                }
+            }
+            if (w) {
+                UILabel *toast = [[UILabel alloc] initWithFrame:CGRectMake((w.bounds.size.width - 280) * 0.5, (w.bounds.size.height - 64) * 0.5, 280, 64)];
+                toast.backgroundColor = [UIColor colorWithRed:0.14 green:0.15 blue:0.17 alpha:0.96];
+                toast.textColor = [UIColor whiteColor];
+                toast.textAlignment = NSTextAlignmentCenter;
+                toast.numberOfLines = 2;
+                toast.layer.cornerRadius = 14;
+                toast.clipsToBounds = YES;
+                toast.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+                toast.text = @"Setup\nStaging complete — reopen the app.";
+                [w addSubview:toast];
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                exit(0);
+            });
+        });
+    }
 }
 
 static const char *(*orig_dyld_get_image_name)(uint32_t image_index) = NULL;
@@ -360,7 +551,9 @@ static int hook_access(const char *path, int amode) {
         errno = ENOENT;
         return -1;
     }
-    return orig_access ? orig_access(path, amode) : -1;
+    char rbuf[1024];
+    const char *rp = redirect_clean_path(path, rbuf, sizeof(rbuf));
+    return orig_access ? orig_access(rp, amode) : -1;
 }
 
 static int (*orig_stat)(const char *path, struct stat *buf) = NULL;
@@ -369,7 +562,9 @@ static int hook_stat(const char *path, struct stat *buf) {
         errno = ENOENT;
         return -1;
     }
-    return orig_stat ? orig_stat(path, buf) : -1;
+    char rbuf[1024];
+    const char *rp = redirect_clean_path(path, rbuf, sizeof(rbuf));
+    return orig_stat ? orig_stat(rp, buf) : -1;
 }
 
 static int (*orig_lstat)(const char *path, struct stat *buf) = NULL;
@@ -378,7 +573,39 @@ static int hook_lstat(const char *path, struct stat *buf) {
         errno = ENOENT;
         return -1;
     }
-    return orig_lstat ? orig_lstat(path, buf) : -1;
+    char rbuf[1024];
+    const char *rp = redirect_clean_path(path, rbuf, sizeof(rbuf));
+    return orig_lstat ? orig_lstat(rp, buf) : -1;
+}
+
+static int (*orig_open)(const char *path, int oflag, ...) = NULL;
+static int hook_open(const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_hidden_path_or_dylib(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    char rbuf[1024];
+    const char *rp = redirect_clean_path(path, rbuf, sizeof(rbuf));
+    if (!orig_open) return -1;
+    return (oflag & O_CREAT) ? orig_open(rp, oflag, mode) : orig_open(rp, oflag);
+}
+
+static FILE *(*orig_fopen)(const char *path, const char *mode) = NULL;
+static FILE *hook_fopen(const char *path, const char *mode) {
+    if (is_hidden_path_or_dylib(path)) {
+        errno = ENOENT;
+        return NULL;
+    }
+    char rbuf[1024];
+    const char *rp = redirect_clean_path(path, rbuf, sizeof(rbuf));
+    return orig_fopen ? orig_fopen(rp, mode) : NULL;
 }
 
 typedef struct {
@@ -466,6 +693,27 @@ static BOOL hook_fileExistsAtPath(id self, SEL _cmd, NSString *path) {
     return orig_fileExistsAtPath ? orig_fileExistsAtPath(self, _cmd, path) : NO;
 }
 
+static NSArray<NSString *> *(*orig_contentsOfDir)(id self, SEL _cmd, NSString *path, NSError **err) = NULL;
+static NSArray<NSString *> *hook_contentsOfDir(id self, SEL _cmd, NSString *path, NSError **err) {
+    NSArray<NSString *> *res = orig_contentsOfDir ? orig_contentsOfDir(self, _cmd, path, err) : nil;
+    if (!res) return nil;
+    NSMutableArray<NSString *> *filtered = [NSMutableArray arrayWithCapacity:res.count];
+    for (NSString *item in res) {
+        if (!is_hidden_path_or_dylib(item.UTF8String)) [filtered addObject:item];
+    }
+    return filtered;
+}
+
+static NSDictionary *(*orig_infoDictionary)(id self, SEL _cmd) = NULL;
+static NSDictionary *hook_infoDictionary(id self, SEL _cmd) {
+    if (g_cleanStaged && self == [NSBundle mainBundle]) {
+        NSString *cleanPlist = [NSString stringWithFormat:@"%s/Info.plist", g_cleanRoot];
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:cleanPlist];
+        if (d) return d;
+    }
+    return orig_infoDictionary ? orig_infoDictionary(self, _cmd) : nil;
+}
+
 static NSUncaughtExceptionHandler *g_prevExHandler = NULL;
 static void iris_safe_exception_handler(NSException *ex) {
     if (g_prevExHandler) g_prevExHandler(ex);
@@ -476,13 +724,17 @@ static void iris_antiban_init(void) {
     if (inited) return;
     inited = YES;
 
+    iris_stage_fluorite_zip();
+
     g_prevExHandler = NSGetUncaughtExceptionHandler();
     NSSetUncaughtExceptionHandler(iris_safe_exception_handler);
 
     Method fm = class_getInstanceMethod([NSFileManager class], @selector(fileExistsAtPath:));
-    if (fm) {
-        orig_fileExistsAtPath = (BOOL (*)(id, SEL, NSString *))method_setImplementation(fm, (IMP)hook_fileExistsAtPath);
-    }
+    if (fm) orig_fileExistsAtPath = (BOOL (*)(id, SEL, NSString *))method_setImplementation(fm, (IMP)hook_fileExistsAtPath);
+    Method fcd = class_getInstanceMethod([NSFileManager class], @selector(contentsOfDirectoryAtPath:error:));
+    if (fcd) orig_contentsOfDir = (NSArray<NSString *> *(*)(id, SEL, NSString *, NSError **))method_setImplementation(fcd, (IMP)hook_contentsOfDir);
+    Method bid = class_getInstanceMethod([NSBundle class], @selector(infoDictionary));
+    if (bid) orig_infoDictionary = (NSDictionary *(*)(id, SEL))method_setImplementation(bid, (IMP)hook_infoDictionary);
 
     IrisRebind rebinds[] = {
         { "_dyld_get_image_name", (void *)hook_dyld_get_image_name, (void **)&orig_dyld_get_image_name },
@@ -490,6 +742,8 @@ static void iris_antiban_init(void) {
         { "access",               (void *)hook_access,               (void **)&orig_access },
         { "stat",                 (void *)hook_stat,                 (void **)&orig_stat },
         { "lstat",                (void *)hook_lstat,                (void **)&orig_lstat },
+        { "open",                 (void *)hook_open,                 (void **)&orig_open },
+        { "fopen",                (void *)hook_fopen,                (void **)&orig_fopen },
     };
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; i++) {

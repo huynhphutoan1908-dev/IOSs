@@ -45,6 +45,7 @@ jobs:
             -framework UIKit \
             -framework CoreGraphics \
             -framework QuartzCore \
+            -lz \
             -Wl,-install_name,@rpath/iriskeygate.dylib \
             -o iriskeygate.dylib \
             iriskeygate.m iris_standalone.m
