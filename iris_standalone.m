@@ -1,7 +1,6 @@
 #import "iris_standalone.h"
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
-#import <MetalKit/MetalKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
@@ -1217,40 +1216,77 @@ typedef struct __attribute__((packed)) {
     uint8_t a;
 } IrisMtlVert;
 
-@interface IrisEspView : MTKView <MTKViewDelegate>
-@property (nonatomic, strong) id<MTLCommandQueue> cmdQueue;
-@property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
-@property (nonatomic, strong) NSArray<id<MTLBuffer>> *vbufs;
-@property (nonatomic, strong) dispatch_semaphore_t frameSem;
-@property (nonatomic, assign) NSUInteger bufIdx;
-@property (nonatomic, assign) NSUInteger vertCount;
-@property (nonatomic, assign) IrisMtlVert *writePtr;
-@property (nonatomic, assign) float viewW;
-@property (nonatomic, assign) float viewH;
-- (void)beginFrameWithWidth:(float)w height:(float)h;
-- (void)endFrameAndRender;
-@end
+static IrisMtlVert g_snapVerts[2][IRIS_MTL_MAX_VERTS];
+static uint32_t g_snapCounts[2] = {0, 0};
+static volatile int g_activeSnap = 0;
 
-@implementation IrisEspView
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
+static IrisMtlVert *g_writeBuf = NULL;
+static uint32_t g_writeCount = 0;
+static float g_writeW = 1.0f;
+static float g_writeH = 1.0f;
+static int g_writeBackIdx = 1;
 
-- (instancetype)initWithFrame:(CGRect)frame {
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    self = [super initWithFrame:frame device:dev];
-    if (self) {
-        self.userInteractionEnabled = NO;
-        self.backgroundColor = [UIColor clearColor];
-        self.opaque = NO;
-        self.layer.opaque = NO;
-        self.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-        self.framebufferOnly = YES;
-        self.enableSetNeedsDisplay = NO;
-        self.paused = YES;
-        self.delegate = self;
+static void mtl_begin_snapshot(float w, float h) {
+    g_writeW = (w > 1.0f) ? w : 1.0f;
+    g_writeH = (h > 1.0f) ? h : 1.0f;
+    g_writeBackIdx = 1 - __atomic_load_n(&g_activeSnap, __ATOMIC_RELAXED);
+    g_writeBuf = g_snapVerts[g_writeBackIdx];
+    g_writeCount = 0;
+}
 
-        if (dev) {
-            _cmdQueue = [dev newCommandQueue];
+static void mtl_publish_snapshot(void) {
+    g_snapCounts[g_writeBackIdx] = g_writeCount;
+    __atomic_store_n(&g_activeSnap, g_writeBackIdx, __ATOMIC_RELEASE);
+    g_writeBuf = NULL;
+}
+
+static void mtl_clear_snapshot(void) {
+    int back = 1 - __atomic_load_n(&g_activeSnap, __ATOMIC_RELAXED);
+    g_snapCounts[back] = 0;
+    __atomic_store_n(&g_activeSnap, back, __ATOMIC_RELEASE);
+}
+
+static CADisplayLink *g_espLink = nil;
+static BOOL g_saVerified = NO;
+static BOOL g_saHasFlu = NO;
+static BOOL g_saStreamproof = YES;
+
+static id<MTLDevice> g_mtlDev = nil;
+static id<MTLLibrary> g_mtlLib = nil;
+static id<MTLRenderPipelineState> g_mtlPipeline = nil;
+static MTLPixelFormat g_mtlPixelFormat = MTLPixelFormatInvalid;
+static id<MTLBuffer> g_mtlRing[3] = {nil, nil, nil};
+static uint32_t g_mtlRingIdx = 0;
+static __thread BOOL t_inPresent = NO;
+
+static void (*orig_presentDrawable)(id self, SEL _cmd, id<MTLDrawable> drawable) = NULL;
+static void (*orig_presentDrawableAtTime)(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval t) = NULL;
+static void (*orig_presentDrawableAfterMin)(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval d) = NULL;
+
+static void iris_encode_esp_on_drawable(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable) {
+    if (!g_saVerified || g_saHasFlu || !cb || !drawable) return;
+    if (![drawable respondsToSelector:@selector(texture)]) return;
+    id<MTLTexture> tex = ((id<CAMetalDrawable>)drawable).texture;
+    if (!tex) return;
+    if ((tex.usage & MTLTextureUsageRenderTarget) == 0) return;
+    if (tex.width < 300 || tex.height < 300) return;
+
+    int idx = __atomic_load_n(&g_activeSnap, __ATOMIC_ACQUIRE);
+    uint32_t cnt = g_snapCounts[idx];
+    if (cnt == 0 || cnt > IRIS_MTL_MAX_VERTS) return;
+
+    id<MTLDevice> dev = cb.device;
+    if (!dev) return;
+
+    @synchronized([NSProcessInfo processInfo]) {
+        if (g_mtlDev != dev) {
+            g_mtlDev = dev;
+            g_mtlLib = nil;
+            g_mtlPipeline = nil;
+            g_mtlPixelFormat = MTLPixelFormatInvalid;
+            for (int i = 0; i < 3; i++) g_mtlRing[i] = nil;
+        }
+        if (!g_mtlLib) {
             NSString *src =
                 @"#include <metal_stdlib>\n"
                  "using namespace metal;\n"
@@ -1261,95 +1297,112 @@ typedef struct __attribute__((packed)) {
                  "}\n"
                  "fragment float4 fs_esp(VOut in [[stage_in]]) { return in.col; }\n";
             NSError *err = nil;
-            id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
-            if (lib) {
-                MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-                vd.attributes[0].format = MTLVertexFormatFloat2;
-                vd.attributes[0].offset = 0;
-                vd.attributes[0].bufferIndex = 0;
-                vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
-                vd.attributes[1].offset = 8;
-                vd.attributes[1].bufferIndex = 0;
-                vd.layouts[0].stride = sizeof(IrisMtlVert);
-                vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+            g_mtlLib = [dev newLibraryWithSource:src options:nil error:&err];
+        }
+        if (g_mtlLib && (!g_mtlPipeline || g_mtlPixelFormat != tex.pixelFormat)) {
+            MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+            vd.attributes[0].format = MTLVertexFormatFloat2;
+            vd.attributes[0].offset = 0;
+            vd.attributes[0].bufferIndex = 0;
+            vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
+            vd.attributes[1].offset = 8;
+            vd.attributes[1].bufferIndex = 0;
+            vd.layouts[0].stride = sizeof(IrisMtlVert);
+            vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
 
-                MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-                pd.vertexFunction = [lib newFunctionWithName:@"vs_esp"];
-                pd.fragmentFunction = [lib newFunctionWithName:@"fs_esp"];
-                pd.vertexDescriptor = vd;
-                pd.colorAttachments[0].pixelFormat = self.colorPixelFormat;
-                pd.colorAttachments[0].blendingEnabled = YES;
-                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-                pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-                pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                _pipeline = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [g_mtlLib newFunctionWithName:@"vs_esp"];
+            pd.fragmentFunction = [g_mtlLib newFunctionWithName:@"fs_esp"];
+            pd.vertexDescriptor = vd;
+            pd.colorAttachments[0].pixelFormat = tex.pixelFormat;
+            pd.colorAttachments[0].blendingEnabled = YES;
+            pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            NSError *err = nil;
+            g_mtlPipeline = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            g_mtlPixelFormat = tex.pixelFormat;
+        }
+        if (!g_mtlPipeline) return;
+        for (int i = 0; i < 3; i++) {
+            if (!g_mtlRing[i]) {
+                g_mtlRing[i] = [dev newBufferWithLength:IRIS_MTL_MAX_VERTS * sizeof(IrisMtlVert)
+                                                options:MTLResourceStorageModeShared];
             }
-            NSMutableArray *bufs = [NSMutableArray arrayWithCapacity:3];
-            for (int i = 0; i < 3; i++) {
-                id<MTLBuffer> b = [dev newBufferWithLength:IRIS_MTL_MAX_VERTS * sizeof(IrisMtlVert)
-                                                 options:MTLResourceStorageModeShared];
-                if (b) [bufs addObject:b];
-            }
-            _vbufs = bufs;
-            _frameSem = dispatch_semaphore_create(3);
+        }
+        uint32_t rIdx = (g_mtlRingIdx++) % 3;
+        id<MTLBuffer> vbuf = g_mtlRing[rIdx];
+        if (!vbuf) return;
+        memcpy(vbuf.contents, g_snapVerts[idx], (size_t)cnt * sizeof(IrisMtlVert));
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = tex;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+        if (enc) {
+            [enc setRenderPipelineState:g_mtlPipeline];
+            [enc setVertexBuffer:vbuf offset:0 atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:cnt];
+            [enc endEncoding];
         }
     }
-    return self;
 }
 
-- (void)beginFrameWithWidth:(float)w height:(float)h {
-    _viewW = (w > 1.0f) ? w : 1.0f;
-    _viewH = (h > 1.0f) ? h : 1.0f;
-    _vertCount = 0;
-    _writePtr = NULL;
-    if (_vbufs.count == 0 || !_frameSem) return;
-    if (dispatch_semaphore_wait(_frameSem, DISPATCH_TIME_NOW) != 0) return;
-    _bufIdx = (_bufIdx + 1) % _vbufs.count;
-    _writePtr = (IrisMtlVert *)_vbufs[_bufIdx].contents;
-}
-
-- (void)endFrameAndRender {
-    if (!_writePtr) return;
-    [self draw];
-}
-
-- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
-
-- (void)drawInMTKView:(MTKView *)view {
-    (void)view;
-    if (!_writePtr) return;
-    if (!_pipeline || !_cmdQueue || _vbufs.count == 0) {
-        _writePtr = NULL;
-        dispatch_semaphore_signal(_frameSem);
-        return;
+static void hook_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
+    if (!t_inPresent) {
+        t_inPresent = YES;
+        iris_encode_esp_on_drawable((id<MTLCommandBuffer>)self, drawable);
+        if (orig_presentDrawable) orig_presentDrawable(self, _cmd, drawable);
+        t_inPresent = NO;
+    } else if (orig_presentDrawable) {
+        orig_presentDrawable(self, _cmd, drawable);
     }
-    MTLRenderPassDescriptor *rpd = self.currentRenderPassDescriptor;
-    id<CAMetalDrawable> drawable = self.currentDrawable;
-    if (!rpd || !drawable) {
-        _writePtr = NULL;
-        dispatch_semaphore_signal(_frameSem);
-        return;
-    }
-    id<MTLCommandBuffer> cb = [_cmdQueue commandBuffer];
-    __weak dispatch_semaphore_t sem = _frameSem;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
-        (void)b;
-        dispatch_semaphore_t s = sem;
-        if (s) dispatch_semaphore_signal(s);
-    }];
-    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-    if (_vertCount > 0) {
-        [enc setRenderPipelineState:_pipeline];
-        [enc setVertexBuffer:_vbufs[_bufIdx] offset:0 atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:_vertCount];
-    }
-    [enc endEncoding];
-    [cb presentDrawable:drawable];
-    [cb commit];
-    _writePtr = NULL;
 }
-@end
+
+static void hook_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval t) {
+    if (!t_inPresent) {
+        t_inPresent = YES;
+        iris_encode_esp_on_drawable((id<MTLCommandBuffer>)self, drawable);
+        if (orig_presentDrawableAtTime) orig_presentDrawableAtTime(self, _cmd, drawable, t);
+        t_inPresent = NO;
+    } else if (orig_presentDrawableAtTime) {
+        orig_presentDrawableAtTime(self, _cmd, drawable, t);
+    }
+}
+
+static void hook_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval d) {
+    if (!t_inPresent) {
+        t_inPresent = YES;
+        iris_encode_esp_on_drawable((id<MTLCommandBuffer>)self, drawable);
+        if (orig_presentDrawableAfterMin) orig_presentDrawableAfterMin(self, _cmd, drawable, d);
+        t_inPresent = NO;
+    } else if (orig_presentDrawableAfterMin) {
+        orig_presentDrawableAfterMin(self, _cmd, drawable, d);
+    }
+}
+
+static void iris_metal_hook_init(void) {
+    static BOOL s_hooked = NO;
+    if (s_hooked) return;
+    s_hooked = YES;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLCommandBuffer> tmp = [q commandBuffer];
+    if (!tmp) return;
+    Class cbCls = object_getClass(tmp);
+    if (!cbCls) return;
+
+    Method m1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
+    if (m1) orig_presentDrawable = (void (*)(id, SEL, id<MTLDrawable>))method_setImplementation(m1, (IMP)hook_presentDrawable);
+    Method m2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
+    if (m2) orig_presentDrawableAtTime = (void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))method_setImplementation(m2, (IMP)hook_presentDrawableAtTime);
+    Method m3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
+    if (m3) orig_presentDrawableAfterMin = (void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))method_setImplementation(m3, (IMP)hook_presentDrawableAfterMin);
+}
 
 // Compact 5x7 column-major bitmap font for ASCII 32..126 (5 bytes/char, bit0=top row..bit6=bottom row)
 static const uint8_t kIrisFont5x7[95][5] = {
@@ -1379,21 +1432,8 @@ static const uint8_t kIrisFont5x7[95][5] = {
     {0x00,0x00,0x7F,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x10,0x08,0x08,0x10,0x08}
 };
 
-static IrisEspView *g_espView = nil;
-static CADisplayLink *g_espLink = nil;
-static BOOL g_saVerified = NO;
-static BOOL g_saHasFlu = NO;
-static BOOL g_saStreamproof = YES;
-
 void iris_standalone_set_streamproof(BOOL enabled) {
     g_saStreamproof = enabled;
-    if (g_espView) {
-        // CALayer disableUpdateMask = 0x12 hides layer from screen capture/recordings
-        SEL sel = NSSelectorFromString(@"setDisableUpdateMask:");
-        if ([g_espView.layer respondsToSelector:sel]) {
-            ((void (*)(id, SEL, uint32_t))objc_msgSend)(g_espView.layer, sel, enabled ? 0x12 : 0);
-        }
-    }
 }
 
 static CGFloat g_cachedScrW = 0;
@@ -1587,7 +1627,7 @@ static BOOL g_lastInstLoot = NO;
     if (g_saHasFlu || !g_saVerified) {
         __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
         g_hookAimLocal = NULL;
-        if (g_espView) g_espView.hidden = YES;
+        mtl_clear_snapshot();
         return;
     }
     init_default_cfg();
@@ -1602,14 +1642,6 @@ static BOOL g_lastInstLoot = NO;
         }
     }
     if (!win) return;
-
-    if (!g_espView) {
-        g_espView = [[IrisEspView alloc] initWithFrame:win.bounds];
-        g_espView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [win insertSubview:g_espView atIndex:1];
-        iris_standalone_set_streamproof(g_cfgShadow[0x5f1a68] != 0);
-    }
-    g_espView.hidden = NO;
 
     if (!resolve_il2cpp()) return;
 
@@ -1648,8 +1680,8 @@ static BOOL g_lastInstLoot = NO;
         s_lastGoodCam = NULL;
     }
     g_diagCam = (cam != NULL);
-    CGFloat sw = g_espView.bounds.size.width;
-    CGFloat sh = g_espView.bounds.size.height;
+    CGFloat sw = win.bounds.size.width;
+    CGFloat sh = win.bounds.size.height;
     g_cachedScrW = fn_ScreenGetWidth ? (CGFloat)fn_ScreenGetWidth() : 0;
     g_cachedScrH = fn_ScreenGetHeight ? (CGFloat)fn_ScreenGetHeight() : 0;
     static BOOL g_lastAspect = NO;
@@ -1776,15 +1808,10 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    static BOOL g_hasActiveLayers = NO;
     static int s_missFrames = 0;
     if (!cam || !local || !g_diagMatch) {
-        if (++s_missFrames >= 5 && g_hasActiveLayers) {
-            [g_espView beginFrameWithWidth:(float)sw height:(float)sh];
-            [g_espView endFrameAndRender];
-            g_hasActiveLayers = NO;
-        }
-        if (s_missFrames >= 5) {
+        if (++s_missFrames >= 5) {
+            mtl_clear_snapshot();
             __atomic_store_n(&g_hookAimPending, 0, __ATOMIC_RELEASE);
             g_hookAimLocal = NULL;
         }
@@ -1834,7 +1861,7 @@ static BOOL g_lastInstLoot = NO;
     }
 
     BOOL needMetal = espOn || (aimOn && g_cfgShadow[slot + 0x08]);
-    if (needMetal) [g_espView beginFrameWithWidth:(float)sw height:(float)sh];
+    if (needMetal) mtl_begin_snapshot((float)sw, (float)sh);
 
     #define MTL_RGBA(arr, dr, dg, db, da, rO, gO, bO, aO) do { \
         const float *_c = (const float *)(arr); \
@@ -1845,13 +1872,13 @@ static BOOL g_lastInstLoot = NO;
     } while (0)
 
     #define MTL_TRI(x1,y1, x2,y2, x3,y3, rr,gg,bb,aa) do { \
-        if (g_espView.writePtr && g_espView.vertCount + 3 <= IRIS_MTL_MAX_VERTS) { \
-            float invW = 2.0f / g_espView.viewW, invH = 2.0f / g_espView.viewH; \
-            IrisMtlVert *vp = g_espView.writePtr + g_espView.vertCount; \
+        if (g_writeBuf && g_writeCount + 3 <= IRIS_MTL_MAX_VERTS) { \
+            float invW = 2.0f / g_writeW, invH = 2.0f / g_writeH; \
+            IrisMtlVert *vp = g_writeBuf + g_writeCount; \
             vp[0] = (IrisMtlVert){ (x1)*invW - 1.0f, 1.0f - (y1)*invH, rr, gg, bb, aa }; \
             vp[1] = (IrisMtlVert){ (x2)*invW - 1.0f, 1.0f - (y2)*invH, rr, gg, bb, aa }; \
             vp[2] = (IrisMtlVert){ (x3)*invW - 1.0f, 1.0f - (y3)*invH, rr, gg, bb, aa }; \
-            g_espView.vertCount += 3; \
+            g_writeCount += 3; \
         } \
     } while (0)
 
@@ -1880,6 +1907,19 @@ static BOOL g_lastInstLoot = NO;
         MTL_RECT_FILL(_x1 - (th), _y0, (th), (rh), rr,gg,bb,aa); \
     } while (0)
 
+    #define MTL_CORNER_BOX(rx,ry, rw,rh, th, rr,gg,bb,aa) do { \
+        float _x0 = (rx), _y0 = (ry), _x1 = _x0 + (rw), _y1 = _y0 + (rh); \
+        float _cw = (rw) * 0.25f, _ch = (rh) * 0.25f; \
+        MTL_RECT_FILL(_x0, _y0, _cw, (th), rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x0, _y0, (th), _ch, rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x1 - _cw, _y0, _cw, (th), rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x1 - (th), _y0, (th), _ch, rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x0, _y1 - (th), _cw, (th), rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x0, _y1 - _ch, (th), _ch, rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x1 - _cw, _y1 - (th), _cw, (th), rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x1 - (th), _y1 - _ch, (th), _ch, rr,gg,bb,aa); \
+    } while (0)
+
     uint8_t lcR, lcG, lcB, lcA, bcR, bcG, bcB, bcA, bicR, bicG, bicB, bicA;
     uint8_t scR, scG, scB, scA, sicR, sicG, sicB, sicA, tcR, tcG, tcB, tcA;
     MTL_RGBA(g_cfgShadow + 0x5f19b4, 1,1,1,0.8f, lcR, lcG, lcB, lcA);
@@ -1891,13 +1931,18 @@ static BOOL g_lastInstLoot = NO;
     float boneThick = *(float *)(g_cfgShadow + 0x5f19b0);
     if (!isfinite(boneThick) || boneThick < 0.8f) boneThick = 1.5f;
 
-    #define MTL_TEXT(cstr, centerX, topY, sc, rr, gg, bb, aa) do { \
+    #define MTL_TEXT(cstr, centerX, topY, sc, rr, gg, bb, aa, withPill) do { \
         const char *_s = (cstr); \
-        if (_s && *_s && g_espView.writePtr) { \
+        if (_s && *_s && g_writeBuf) { \
             int _len = 0; while (_s[_len] && _len < 28) _len++; \
             float _cw = 6.0f * (sc); \
-            float _x0 = (centerX) - (_len * _cw - (sc)) * 0.5f; \
+            float _tw = _len * _cw - (sc); \
+            float _th = 7.0f * (sc); \
+            float _x0 = (centerX) - _tw * 0.5f; \
             float _y0 = (topY); \
+            if (withPill) { \
+                MTL_RECT_FILL(_x0 - 3.5f, _y0 - 2.0f, _tw + 7.0f, _th + 4.0f, 10, 12, 16, 155); \
+            } \
             for (int _ci = 0; _ci < _len; _ci++) { \
                 unsigned char _ch = (unsigned char)_s[_ci]; \
                 if (_ch < 32 || _ch > 126) _ch = '?'; \
@@ -1909,7 +1954,7 @@ static BOOL g_lastInstLoot = NO;
                         if (_bits & (1u << _cy)) { \
                             float _px = _x0 + _ci * _cw + _cx * (sc); \
                             float _py = _y0 + _cy * (sc); \
-                            MTL_RECT_FILL(_px + 1.0f, _py + 1.0f, (sc), (sc), 0, 0, 0, 190); \
+                            MTL_RECT_FILL(_px + 0.8f, _py + 0.8f, (sc), (sc), 0, 0, 0, 190); \
                             MTL_RECT_FILL(_px, _py, (sc), (sc), rr, gg, bb, aa); \
                         } \
                     } \
@@ -2007,8 +2052,10 @@ static BOOL g_lastInstLoot = NO;
 
             if (espBox) {
                 uint8_t r = isVis ? bcR : bicR, g = isVis ? bcG : bicG, b = isVis ? bcB : bicB, a = isVis ? bcA : bicA;
-                MTL_RECT_STROKE(boxX - 0.8f, boxY - 0.8f, bw + 1.6f, bh + 1.6f, 2.2f, 0, 0, 0, 175);
-                MTL_RECT_STROKE(boxX, boxY, bw, bh, 1.2f, r, g, b, a);
+                MTL_RECT_FILL(boxX, boxY, bw, bh, r, g, b, 18);
+                MTL_RECT_STROKE(boxX, boxY, bw, bh, 0.8f, r, g, b, 80);
+                MTL_CORNER_BOX(boxX - 0.8f, boxY - 0.8f, bw + 1.6f, bh + 1.6f, 2.5f, 0, 0, 0, 185);
+                MTL_CORNER_BOX(boxX, boxY, bw, bh, 1.6f, r, g, b, a);
             }
             if (espLine) {
                 float tx = boxX + bw * 0.5f, ty = boxY;
@@ -2024,6 +2071,9 @@ static BOOL g_lastInstLoot = NO;
                     neckW = (Vec3){ headW.x * 0.78f + hipW.x * 0.22f, headW.y * 0.78f + hipW.y * 0.22f, headW.z * 0.78f + hipW.z * 0.22f };
                     if (!w2s(cam, neckW, sw, sh, &neckS)) neckS = headBoneS;
                     uint8_t r = isVis ? scR : sicR, g = isVis ? scG : sicG, b = isVis ? scB : sicB, a = isVis ? scA : sicA;
+                    float bgTh = boneThick + 1.2f;
+                    MTL_LINE((float)headBoneS.x, (float)headBoneS.y, (float)neckS.x, (float)neckS.y, bgTh, 0, 0, 0, 150);
+                    MTL_LINE((float)neckS.x, (float)neckS.y, (float)hipS.x, (float)hipS.y, bgTh, 0, 0, 0, 150);
                     MTL_LINE((float)headBoneS.x, (float)headBoneS.y, (float)neckS.x, (float)neckS.y, boneThick, r, g, b, a);
                     MTL_LINE((float)neckS.x, (float)neckS.y, (float)hipS.x, (float)hipS.y, boneThick, r, g, b, a);
                     void *limbTFs[4] = {
@@ -2037,6 +2087,7 @@ static BOOL g_lastInstLoot = NO;
                         CGPoint ls = {0};
                         if (limbTFs[l] && get_tf_pos(limbTFs[l], &lw) && w2s(cam, lw, sw, sh, &ls)) {
                             CGPoint originS = (l < 2) ? neckS : hipS;
+                            MTL_LINE((float)originS.x, (float)originS.y, (float)ls.x, (float)ls.y, bgTh, 0, 0, 0, 150);
                             MTL_LINE((float)originS.x, (float)originS.y, (float)ls.x, (float)ls.y, boneThick, r, g, b, a);
                         }
                     }
@@ -2046,7 +2097,8 @@ static BOOL g_lastInstLoot = NO;
                 float hpRatio = fmaxf(0.0f, fminf(1.0f, curHP / maxHP));
                 float barX = boxX - 6.0f;
                 float barW = 3.0f;
-                MTL_RECT_FILL(barX - 1.0f, boxY - 1.0f, barW + 2.0f, bh + 2.0f, 0, 0, 0, 195);
+                MTL_RECT_FILL(barX - 1.0f, boxY - 1.0f, barW + 2.0f, bh + 2.0f, 0, 0, 0, 200);
+                MTL_RECT_FILL(barX, boxY, barW, bh, 20, 20, 24, 180);
                 float fillH = bh * hpRatio;
                 uint8_t hr = (hpRatio > 0.6f) ? 38 : ((hpRatio > 0.3f) ? 250 : 242);
                 uint8_t hg = (hpRatio > 0.6f) ? 235 : ((hpRatio > 0.3f) ? 204 : 56);
@@ -2077,7 +2129,7 @@ static BOOL g_lastInstLoot = NO;
                 } else {
                     snprintf(lblBuf, sizeof(lblBuf), "%.0fm", dist);
                 }
-                MTL_TEXT(lblBuf, (float)(boxX + bw * 0.5f), boxY - (7.0f * glyphScale) - 3.0f, glyphScale, tcR, tcG, tcB, tcA);
+                MTL_TEXT(lblBuf, (float)(boxX + bw * 0.5f), boxY - (7.0f * glyphScale) - 5.0f, glyphScale, tcR, tcG, tcB, tcA, YES);
             }
         }
 
@@ -2113,7 +2165,7 @@ static BOOL g_lastInstLoot = NO;
         float csz = fmaxf(10.0f, *(float *)(g_cfgShadow + 0x5f1a24));
         char cntBuf[16];
         snprintf(cntBuf, sizeof(cntBuf), "%d", nearby);
-        MTL_TEXT(cntBuf, (float)(sw * 0.5f), 44.0f, fmaxf(1.8f, csz / 7.5f), cR, cG, cB, cA);
+        MTL_TEXT(cntBuf, (float)(sw * 0.5f), 44.0f, fmaxf(1.8f, csz / 7.5f), cR, cG, cB, cA, YES);
     }
 
     if (aimOn && g_cfgShadow[slot + 0x08] && aimFov > 2.0f) {
@@ -2133,6 +2185,7 @@ static BOOL g_lastInstLoot = NO;
     }
 
     #undef MTL_TEXT
+    #undef MTL_CORNER_BOX
     #undef MTL_RGBA
     #undef MTL_TRI
     #undef MTL_RECT_FILL
@@ -2140,17 +2193,9 @@ static BOOL g_lastInstLoot = NO;
     #undef MTL_RECT_STROKE
 
     if (needMetal) {
-        if (g_espView.vertCount > 0 || g_hasActiveLayers) {
-            [g_espView endFrameAndRender];
-            g_hasActiveLayers = (g_espView.vertCount > 0);
-        } else {
-            g_espView.writePtr = NULL;
-            if (g_espView.frameSem) dispatch_semaphore_signal(g_espView.frameSem);
-        }
-    } else if (g_hasActiveLayers) {
-        [g_espView beginFrameWithWidth:(float)sw height:(float)sh];
-        [g_espView endFrameAndRender];
-        g_hasActiveLayers = NO;
+        mtl_publish_snapshot();
+    } else {
+        mtl_clear_snapshot();
     }
 
     int32_t aimMethod = *(int32_t *)(g_cfgShadow + slot + 0x04); // 0=Camera, 1=Silent(snap-on-fire)
@@ -2237,14 +2282,15 @@ void iris_standalone_start(BOOL isVerified, BOOL hasFlu) {
     init_default_cfg();
     iris_antiban_init();
     if (hasFlu) return;
+    iris_metal_hook_init();
     if (!g_espLink) {
         g_espLink = [CADisplayLink displayLinkWithTarget:[IrisStandaloneDriver class] selector:@selector(onTick:)];
-        g_espLink.preferredFramesPerSecond = 30;
+        g_espLink.preferredFramesPerSecond = 60;
         [g_espLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
 }
 
 void iris_standalone_set_verified(BOOL isVerified) {
     g_saVerified = isVerified;
-    if (g_espView && !isVerified) g_espView.hidden = YES;
+    if (!isVerified) mtl_clear_snapshot();
 }
