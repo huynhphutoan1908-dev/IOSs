@@ -66,5 +66,16 @@ static void init_mindze_bypass(void) {
             Method mStart3 = class_getClassMethod(apiClient, sel_registerName("startAuthorization:onRevoked:onTerminal:"));
             if (mStart3) method_setImplementation(mStart3, (IMP)hook_startAuthorization3);
         }
+
+        unsigned int classCount = 0;
+        Class *classes = objc_copyClassList(&classCount);
+        SEL selIsAuth = sel_registerName("isAuthorized");
+        for (unsigned int i = 0; i < classCount; i++) {
+            Method mInstAuth = class_getInstanceMethod(classes[i], selIsAuth);
+            if (mInstAuth) {
+                method_setImplementation(mInstAuth, (IMP)hook_isAuthorized);
+            }
+        }
+        if (classes) free(classes);
     }
 }
