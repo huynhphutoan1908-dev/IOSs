@@ -41,12 +41,20 @@ static void hook_setContinueAuth(id self, SEL _cmd, void (^block)(void)) {
     }
 }
 
-static id (*orig_alertWithTitle)(id, SEL, NSString *, NSString *, UIAlertControllerStyle) = NULL;
-static id hook_alertWithTitle(id self, SEL _cmd, NSString *title, NSString *message, UIAlertControllerStyle style) {
-    if (message && ([message containsString:@"UUID"] || [message containsString:@"key"])) {
-        return nil;
+static void (*orig_presentVC)(id, SEL, UIViewController *, BOOL, void (^)(void)) = NULL;
+static void hook_presentVC(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+    if (!vc) return;
+    if ([vc isKindOfClass:[UIAlertController class]]) {
+        NSString *msg = ((UIAlertController *)vc).message ?: @"";
+        NSString *ttl = ((UIAlertController *)vc).title ?: @"";
+        if ([msg containsString:@"UUID"] || [msg containsString:@"key"] || [ttl containsString:@"thiết bị"]) {
+            if (completion) completion();
+            return;
+        }
     }
-    return orig_alertWithTitle(self, _cmd, title, message, style);
+    if (orig_presentVC) {
+        orig_presentVC(self, _cmd, vc, animated, completion);
+    }
 }
 
 __attribute__((constructor))
@@ -70,12 +78,12 @@ static void init_mindze_bypass(void) {
             if (mStart3) method_setImplementation(mStart3, (IMP)hook_startAuthorization3);
         }
 
-        Class alertCls = objc_getClass("UIAlertController");
-        if (alertCls) {
-            Method mAlert = class_getClassMethod(alertCls, sel_registerName("alertControllerWithTitle:message:preferredStyle:"));
-            if (mAlert) {
-                orig_alertWithTitle = (id (*)(id, SEL, NSString *, NSString *, UIAlertControllerStyle))method_getImplementation(mAlert);
-                method_setImplementation(mAlert, (IMP)hook_alertWithTitle);
+        Class vcCls = objc_getClass("UIViewController");
+        if (vcCls) {
+            Method mPresent = class_getInstanceMethod(vcCls, sel_registerName("presentViewController:animated:completion:"));
+            if (mPresent) {
+                orig_presentVC = (void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))method_getImplementation(mPresent);
+                method_setImplementation(mPresent, (IMP)hook_presentVC);
             }
         }
 
