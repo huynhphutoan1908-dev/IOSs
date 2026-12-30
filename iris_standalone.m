@@ -1206,7 +1206,7 @@ static void iris_antiban_init(void) {
 
 #pragma mark - Standalone ESP Overlay & Frame Loop
 
-#define IRIS_MTL_MAX_VERTS 16384
+#define IRIS_MTL_MAX_VERTS 32768
 
 typedef struct __attribute__((packed)) {
     float x;
@@ -1227,9 +1227,6 @@ typedef struct __attribute__((packed)) {
 @property (nonatomic, assign) IrisMtlVert *writePtr;
 @property (nonatomic, assign) float viewW;
 @property (nonatomic, assign) float viewH;
-@property (nonatomic, strong) UILabel *counterLbl;
-@property (nonatomic, strong) NSMutableArray<CATextLayer *> *textPool;
-- (CATextLayer *)textLayerAtIndex:(NSUInteger)idx;
 - (void)beginFrameWithWidth:(float)w height:(float)h;
 - (void)endFrameAndRender;
 @end
@@ -1297,15 +1294,6 @@ typedef struct __attribute__((packed)) {
             _vbufs = bufs;
             _frameSem = dispatch_semaphore_create(3);
         }
-
-        _textPool = [NSMutableArray arrayWithCapacity:32];
-
-        _counterLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 44, frame.size.width, 30)];
-        _counterLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        _counterLbl.textAlignment = NSTextAlignmentCenter;
-        _counterLbl.font = [UIFont boldSystemFontOfSize:22];
-        _counterLbl.hidden = YES;
-        [self addSubview:_counterLbl];
     }
     return self;
 }
@@ -1361,27 +1349,35 @@ typedef struct __attribute__((packed)) {
     [cb commit];
     _writePtr = NULL;
 }
-
-- (CATextLayer *)textLayerAtIndex:(NSUInteger)idx {
-    CGFloat scale = [UIScreen mainScreen].scale;
-    if (scale <= 0) scale = 1.0;
-    while (_textPool.count <= idx) {
-        CATextLayer *t = [CATextLayer layer];
-        t.actions = @{@"string": [NSNull null], @"hidden": [NSNull null], @"frame": [NSNull null], @"bounds": [NSNull null], @"position": [NSNull null], @"foregroundColor": [NSNull null]};
-        t.contentsScale = scale;
-        t.alignmentMode = kCAAlignmentCenter;
-        t.truncationMode = kCATruncationEnd;
-        t.shadowColor = [UIColor blackColor].CGColor;
-        t.shadowOpacity = 0.9f;
-        t.shadowRadius = 1.5f;
-        t.shadowOffset = CGSizeMake(0.0, 1.0);
-        t.hidden = YES;
-        [self.layer addSublayer:t];
-        [_textPool addObject:t];
-    }
-    return _textPool[idx];
-}
 @end
+
+// Compact 5x7 column-major bitmap font for ASCII 32..126 (5 bytes/char, bit0=top row..bit6=bottom row)
+static const uint8_t kIrisFont5x7[95][5] = {
+    {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
+    {0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
+    {0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},{0x14,0x08,0x3E,0x08,0x14},{0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
+    {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},{0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
+    {0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},
+    {0x32,0x49,0x79,0x41,0x3E},{0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x49,0x49,0x7A},
+    {0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
+    {0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
+    {0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},
+    {0x63,0x14,0x08,0x14,0x63},{0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7F,0x41,0x41,0x00},
+    {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
+    {0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},{0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},
+    {0x38,0x44,0x44,0x48,0x7F},{0x38,0x54,0x54,0x54,0x18},{0x08,0x7E,0x09,0x01,0x02},{0x0C,0x52,0x52,0x52,0x3E},
+    {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x44,0x3D,0x00},{0x7F,0x10,0x28,0x44,0x00},
+    {0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
+    {0x7C,0x14,0x14,0x14,0x08},{0x08,0x14,0x14,0x18,0x7C},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
+    {0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
+    {0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},
+    {0x00,0x00,0x7F,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x10,0x08,0x08,0x10,0x08}
+};
 
 static IrisEspView *g_espView = nil;
 static CADisplayLink *g_espLink = nil;
@@ -1522,7 +1518,7 @@ static Quat quat_slerp(Quat a, Quat b, float t) {
 }
 
 static BOOL get_tf_pos(void *tf, Vec3 *out) {
-    if (!is_unity_alive(tf) || !fn_TransformGetPosInjected) return NO;
+    if (!is_valid_ptr(tf) || !fn_TransformGetPosInjected) return NO;
     fn_TransformGetPosInjected(tf, out);
     return isfinite(out->x) && isfinite(out->y) && isfinite(out->z);
 }
@@ -1770,13 +1766,6 @@ static BOOL g_lastInstLoot = NO;
         if (g_hasActiveLayers) {
             [g_espView beginFrameWithWidth:(float)sw height:(float)sh];
             [g_espView endFrameAndRender];
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            g_espView.counterLbl.hidden = YES;
-            for (CATextLayer *tl in g_espView.textPool) {
-                if (!tl.hidden) tl.hidden = YES;
-            }
-            [CATransaction commit];
             g_hasActiveLayers = NO;
         }
         __atomic_store_n(&g_hookAimPending, 0, __ATOMIC_RELEASE);
@@ -1791,21 +1780,10 @@ static BOOL g_lastInstLoot = NO;
     BOOL espDist = g_cfgShadow[0x5f19ad] != 0;
     BOOL espBone = g_cfgShadow[0x5f19ae] != 0;
 
-    float *tc = (float *)(g_cfgShadow + 0x5f1a28);
-    static CGColorRef s_cachedTextCG = NULL;
-    static float s_lastTc[4] = {-1, -1, -1, -1};
-    if (!s_cachedTextCG || memcmp(s_lastTc, tc, 16) != 0) {
-        if (s_cachedTextCG) CGColorRelease(s_cachedTextCG);
-        UIColor *u = [UIColor colorWithRed:isfinite(tc[0]) ? fmaxf(0, fminf(1, tc[0])) : 1.0f
-                                     green:isfinite(tc[1]) ? fmaxf(0, fminf(1, tc[1])) : 1.0f
-                                      blue:isfinite(tc[2]) ? fmaxf(0, fminf(1, tc[2])) : 1.0f
-                                     alpha:isfinite(tc[3]) ? fmaxf(0, fminf(1, tc[3])) : 1.0f];
-        s_cachedTextCG = CGColorRetain(u.CGColor);
-        memcpy(s_lastTc, tc, 16);
-    }
     float textSize = *(float *)(g_cfgShadow + 0x5f1a38);
     if (!isfinite(textSize) || textSize < 8.0f) textSize = 12.0f;
     if (textSize > 32.0f) textSize = 32.0f;
+    float glyphScale = fmaxf(1.2f, textSize / 7.5f);
 
     int32_t wIdx = *(int32_t *)(g_cfgShadow + 0x5f15e0);
     if (wIdx < 0 || wIdx > 9) wIdx = 0;
@@ -1884,17 +1862,44 @@ static BOOL g_lastInstLoot = NO;
     } while (0)
 
     uint8_t lcR, lcG, lcB, lcA, bcR, bcG, bcB, bcA, bicR, bicG, bicB, bicA;
-    uint8_t scR, scG, scB, scA, sicR, sicG, sicB, sicA;
+    uint8_t scR, scG, scB, scA, sicR, sicG, sicB, sicA, tcR, tcG, tcB, tcA;
     MTL_RGBA(g_cfgShadow + 0x5f19b4, 1,1,1,0.8f, lcR, lcG, lcB, lcA);
     MTL_RGBA(g_cfgShadow + 0x5f19d4, 0.2f,1,0.4f,1, bcR, bcG, bcB, bcA);
     MTL_RGBA(g_cfgShadow + 0x5f19e4, 1,0.25f,0.25f,1, bicR, bicG, bicB, bicA);
     MTL_RGBA(g_cfgShadow + 0x5f19f4, 0.2f,1,0.4f,1, scR, scG, scB, scA);
     MTL_RGBA(g_cfgShadow + 0x5f1a04, 1,0.25f,0.25f,1, sicR, sicG, sicB, sicA);
+    MTL_RGBA(g_cfgShadow + 0x5f1a28, 1,1,1,1, tcR, tcG, tcB, tcA);
     float boneThick = *(float *)(g_cfgShadow + 0x5f19b0);
     if (!isfinite(boneThick) || boneThick < 0.8f) boneThick = 1.5f;
 
+    #define MTL_TEXT(cstr, centerX, topY, sc, rr, gg, bb, aa) do { \
+        const char *_s = (cstr); \
+        if (_s && *_s && g_espView.writePtr) { \
+            int _len = 0; while (_s[_len] && _len < 28) _len++; \
+            float _cw = 6.0f * (sc); \
+            float _x0 = (centerX) - (_len * _cw - (sc)) * 0.5f; \
+            float _y0 = (topY); \
+            for (int _ci = 0; _ci < _len; _ci++) { \
+                unsigned char _ch = (unsigned char)_s[_ci]; \
+                if (_ch < 32 || _ch > 126) _ch = '?'; \
+                const uint8_t *_cols = kIrisFont5x7[_ch - 32]; \
+                for (int _cx = 0; _cx < 5; _cx++) { \
+                    uint8_t _bits = _cols[_cx]; \
+                    if (!_bits) continue; \
+                    for (int _cy = 0; _cy < 7; _cy++) { \
+                        if (_bits & (1u << _cy)) { \
+                            float _px = _x0 + _ci * _cw + _cx * (sc); \
+                            float _py = _y0 + _cy * (sc); \
+                            MTL_RECT_FILL(_px + 1.0f, _py + 1.0f, (sc), (sc), 0, 0, 0, 190); \
+                            MTL_RECT_FILL(_px, _py, (sc), (sc), rr, gg, bb, aa); \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
+
     int nearby = 0;
-    NSUInteger usedTextLayers = 0;
 
     void *bestTarget = NULL;
     Vec3 bestBonePos = {0, 0, 0};
@@ -1912,18 +1917,19 @@ static BOOL g_lastInstLoot = NO;
         if (ltf) get_tf_pos(ltf, &camPos);
     }
 
-    BOOL needTextTx = (espOn && (espNick || espDist)) || g_espView.textPool.count > 0 || !g_espView.counterLbl.hidden;
-    if (needTextTx) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-    }
+    static void *s_visPtrs[100];
+    static BOOL s_visVals[100];
+    static int s_visCount = 0;
+    static int s_visTick = 0;
+    BOOL refreshVis = ((s_visTick++ % 6) == 0);
+    if (refreshVis) s_visCount = 0;
 
     int32_t localTeam = -1;
     if (!safe_read_i32((const uint8_t *)local + 0x4A8, &localTeam)) localTeam = -1;
     if (localTeam < 0 && local && fn_GetTeamIndex) localTeam = fn_GetTeamIndex(local);
     for (int i = 0; i < pCount; i++) {
         void *p = players[i];
-        if (!is_player_instance(p) || p == local) continue;
+        if (!p || p == local) continue;
         if (fn_GetIsAvatarInitialized && !fn_GetIsAvatarInitialized(p)) continue;
         if (fn_IsLocalPlayer && fn_IsLocalPlayer(p)) continue;
         if (fn_IsLocalTeammate && fn_IsLocalTeammate(p)) continue;
@@ -1958,8 +1964,23 @@ static BOOL g_lastInstLoot = NO;
             if (!isfinite(maxHP) || maxHP <= 0.0f) maxHP = 200.0f;
         }
 
+        BOOL isVis = YES;
+        if (fn_IsVisible && ((espOn && boxOnScreen) || (aimOn && g_cfgShadow[slot + 0x1c]))) {
+            BOOL foundVis = NO;
+            for (int k = 0; k < s_visCount; k++) {
+                if (s_visPtrs[k] == p) { isVis = s_visVals[k]; foundVis = YES; break; }
+            }
+            if (!foundVis) {
+                isVis = fn_IsVisible(p);
+                if (s_visCount < 100) {
+                    s_visPtrs[s_visCount] = p;
+                    s_visVals[s_visCount] = isVis;
+                    s_visCount++;
+                }
+            }
+        }
+
         if (espOn && boxOnScreen) {
-            BOOL isVis = (!fn_IsVisible || fn_IsVisible(p));
             float bh = fabsf((float)(rootS.y - headS.y));
             if (bh < 8.0f) bh = 8.0f;
             float bw = bh * 0.5f;
@@ -2029,34 +2050,21 @@ static BOOL g_lastInstLoot = NO;
                         }
                     }
                 }
-                NSString *labelStr = nil;
+                char lblBuf[64];
                 if (espNick && espDist) {
-                    labelStr = (nick.length > 0) ? [NSString stringWithFormat:@"%@  %.0fm", nick, dist] : [NSString stringWithFormat:@"%.0fm", dist];
+                    if (nick.length > 0) snprintf(lblBuf, sizeof(lblBuf), "%s %.0fm", nick.UTF8String, dist);
+                    else snprintf(lblBuf, sizeof(lblBuf), "%.0fm", dist);
                 } else if (espNick) {
-                    labelStr = (nick.length > 0) ? nick : @"Enemy";
+                    snprintf(lblBuf, sizeof(lblBuf), "%s", (nick.length > 0) ? nick.UTF8String : "Enemy");
                 } else {
-                    labelStr = [NSString stringWithFormat:@"%.0fm", dist];
+                    snprintf(lblBuf, sizeof(lblBuf), "%.0fm", dist);
                 }
-
-                CATextLayer *tl = [g_espView textLayerAtIndex:usedTextLayers++];
-                if (tl.hidden) tl.hidden = NO;
-                if (![tl.string isEqual:labelStr]) tl.string = labelStr;
-                if (tl.fontSize != textSize) tl.fontSize = textSize;
-                if (tl.foregroundColor != s_cachedTextCG) tl.foregroundColor = s_cachedTextCG;
-                CGFloat lblW = 180.0;
-                CGFloat lblH = textSize + 6.0;
-                CGRect targetFrame = CGRectMake(floor(headS.x - lblW * 0.5), floor(boxY - lblH - 2.0), lblW, lblH);
-                CGRect curFrame = tl.frame;
-                if (fabs(curFrame.origin.x - targetFrame.origin.x) >= 0.5 ||
-                    fabs(curFrame.origin.y - targetFrame.origin.y) >= 0.5 ||
-                    curFrame.size.height != targetFrame.size.height) {
-                    tl.frame = targetFrame;
-                }
+                MTL_TEXT(lblBuf, (float)(boxX + bw * 0.5f), boxY - (7.0f * glyphScale) - 3.0f, glyphScale, tcR, tcG, tcB, tcA);
             }
         }
 
         if (aimOn && g_cfgShadow[slot + 0x01] && triggerActive && curHP > 0.0f && dist >= 0.5f && dist <= aimMaxDist) {
-            if (g_cfgShadow[slot + 0x1c] && fn_IsVisible && !fn_IsVisible(p)) continue;
+            if (g_cfgShadow[slot + 0x1c] && !isVis) continue;
             if (g_cfgShadow[slot + 0x1d] && fn_GetIsDieing && fn_GetIsDieing(p)) continue;
             if (g_cfgShadow[slot + 0x1e] && fn_IsInVehicle && fn_IsInVehicle(p)) continue;
 
@@ -2081,24 +2089,13 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    if (needTextTx) {
-        for (NSUInteger idx = usedTextLayers; idx < g_espView.textPool.count; idx++) {
-            CATextLayer *tl = g_espView.textPool[idx];
-            if (!tl.hidden) tl.hidden = YES;
-        }
-        if (espOn && g_cfgShadow[0x5f19af] && nearby > 0) {
-            static int s_lastNearby = -1;
-            static float s_lastCc[4] = {-1,-1,-1,-1}, s_lastCsz = -1;
-            float *cc = (float *)(g_cfgShadow + 0x5f1a14);
-            float csz = fmaxf(10.0f, *(float *)(g_cfgShadow + 0x5f1a24));
-            if (g_espView.counterLbl.hidden) g_espView.counterLbl.hidden = NO;
-            if (memcmp(s_lastCc, cc, 16) != 0) { g_espView.counterLbl.textColor = [UIColor colorWithRed:cc[0] green:cc[1] blue:cc[2] alpha:cc[3]]; memcpy(s_lastCc, cc, 16); }
-            if (s_lastCsz != csz) { g_espView.counterLbl.font = [UIFont boldSystemFontOfSize:csz]; s_lastCsz = csz; }
-            if (s_lastNearby != nearby) { g_espView.counterLbl.text = [NSString stringWithFormat:@"%d", nearby]; s_lastNearby = nearby; }
-        } else if (!g_espView.counterLbl.hidden) {
-            g_espView.counterLbl.hidden = YES;
-        }
-        [CATransaction commit];
+    if (espOn && g_cfgShadow[0x5f19af] && nearby > 0) {
+        uint8_t cR, cG, cB, cA;
+        MTL_RGBA(g_cfgShadow + 0x5f1a14, 1,1,1,1, cR, cG, cB, cA);
+        float csz = fmaxf(10.0f, *(float *)(g_cfgShadow + 0x5f1a24));
+        char cntBuf[16];
+        snprintf(cntBuf, sizeof(cntBuf), "%d", nearby);
+        MTL_TEXT(cntBuf, (float)(sw * 0.5f), 44.0f, fmaxf(1.8f, csz / 7.5f), cR, cG, cB, cA);
     }
 
     if (aimOn && g_cfgShadow[slot + 0x08] && aimFov > 2.0f) {
@@ -2117,6 +2114,7 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
+    #undef MTL_TEXT
     #undef MTL_RGBA
     #undef MTL_TRI
     #undef MTL_RECT_FILL
@@ -2126,7 +2124,7 @@ static BOOL g_lastInstLoot = NO;
     if (needMetal) {
         if (g_espView.vertCount > 0 || g_hasActiveLayers) {
             [g_espView endFrameAndRender];
-            g_hasActiveLayers = (g_espView.vertCount > 0) || (usedTextLayers > 0) || !g_espView.counterLbl.hidden;
+            g_hasActiveLayers = (g_espView.vertCount > 0);
         } else {
             g_espView.writePtr = NULL;
             if (g_espView.frameSem) dispatch_semaphore_signal(g_espView.frameSem);
