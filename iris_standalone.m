@@ -1760,16 +1760,6 @@ static BOOL g_lastInstLoot = NO;
     BOOL needMetal = espOn || (aimOn && g_cfgShadow[slot + 0x08]);
     FluoriteDrawList *dl = needMetal ? mtl_begin_snapshot((float)sw, (float)sh) : NULL;
 
-    static inline uint32_t flu_col(const void *arr, float dr, float dg, float db, float da) {
-        const float *c = (const float *)arr;
-        float r = fmaxf(0.0f, fminf(1.0f, isfinite(c[0]) ? c[0] : dr));
-        float g = fmaxf(0.0f, fminf(1.0f, isfinite(c[1]) ? c[1] : dg));
-        float b = fmaxf(0.0f, fminf(1.0f, isfinite(c[2]) ? c[2] : db));
-        float a = fmaxf(0.0f, fminf(1.0f, isfinite(c[3]) ? c[3] : da));
-        return fluorite_esp_color_pack(r, g, b, a);
-    }
-    (void)flu_col;
-
     #define FLU_COL(arr, dr, dg, db, da) ({ \
         const float *_c = (const float *)(arr); \
         fluorite_esp_color_pack( \
