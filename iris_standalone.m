@@ -162,6 +162,8 @@ static void  (*fn_DoAutoPickUp)(void) = NULL;
 
 static void *(*fn_CameraMain)(void) = NULL;
 static void  (*fn_WorldToScreenInjected)(void *cam, Vec3 *pos, int eye, Vec3 *out) = NULL;
+static void  (*fn_CameraWorldToCamInjected)(void *cam, float *outMat16) = NULL;
+static void  (*fn_CameraProjInjected)(void *cam, float *outMat16) = NULL;
 static void  (*fn_CameraSetAspect)(void *cam, float aspect) = NULL;
 static void *(*fn_CameraCurrent)(void) = NULL;
 static void *(*fn_ComponentGetTransform)(void *comp) = NULL;
@@ -212,8 +214,8 @@ static Quat g_hookAimQuat = {0, 0, 0, 1};
 
 static void hook_MJG_LateUpdate(void *self, void *methodInfo) {
     if (orig_MJG_LateUpdate) orig_MJG_LateUpdate(self, methodInfo);
-    if (__atomic_load_n(&g_hookAimPending, __ATOMIC_ACQUIRE) && is_unity_alive(g_hookAimLocal) && fn_SetAimRotation) {
-        fn_SetAimRotation(g_hookAimLocal, g_hookAimQuat, YES);
+    if (self && self == g_hookAimLocal && __atomic_load_n(&g_hookAimPending, __ATOMIC_ACQUIRE) && is_unity_alive(self) && fn_SetAimRotation) {
+        fn_SetAimRotation(self, g_hookAimQuat, YES);
     }
 }
 
@@ -297,9 +299,8 @@ static BOOL resolve_il2cpp(void) {
     fn_GetLocalPlayerOrObServer = method_ptr(clsFacade, "GetLocalPlayerOrObServer", 0);
     fn_FacadeIsLocalTeammate = static_method_ptr(clsFacade, "IsLocalTeammate", 1);
 
-    void *clsMJG = find_class_in_domain("COW.GamePlay", "MJGFIIOFACL");
-    if (clsMJG && !orig_MJG_LateUpdate && p_il2cpp_class_get_method_from_name) {
-        void *mLate = p_il2cpp_class_get_method_from_name(clsMJG, "LateUpdate", 0);
+    if (!orig_MJG_LateUpdate && p_il2cpp_class_get_method_from_name) {
+        void *mLate = p_il2cpp_class_get_method_from_name(clsPlayer, "LateUpdate", 0);
         if (mLate && *(void **)mLate && *(void **)mLate != (void *)hook_MJG_LateUpdate) {
             orig_MJG_LateUpdate = (void (*)(void *, void *))(*(void **)mLate);
             *(void **)mLate = (void *)hook_MJG_LateUpdate;
@@ -356,6 +357,8 @@ static BOOL resolve_il2cpp(void) {
     fn_CameraMain           = method_ptr(clsCam, "get_main", 0);
     fn_CameraCurrent        = method_ptr(clsCam, "get_current", 0);
     fn_WorldToScreenInjected = method_ptr(clsCam, "WorldToScreenPoint_Injected", 3);
+    fn_CameraWorldToCamInjected = method_ptr(clsCam, "get_worldToCameraMatrix_Injected", 1);
+    fn_CameraProjInjected   = method_ptr(clsCam, "get_projectionMatrix_Injected", 1);
     fn_CameraSetAspect      = method_ptr(clsCam, "set_aspect", 1);
     fn_ComponentGetTransform = clsComp ? method_ptr(clsComp, "get_transform", 0) : NULL;
     if (clsScreen) {
@@ -468,17 +471,20 @@ static int collect_players_from_dict_stride(void *dictObj, size_t stride, size_t
     if (!safe_read_ptr((const uint8_t *)dictObj + 0x18, &entries) || !is_valid_ptr(entries)) return 0;
     int32_t count = 0;
     int32_t maxLen = 0;
-    if (!safe_read_i32((const uint8_t *)dictObj + 0x20, &count) || count <= 0 || count > 512) return 0;
+    if (!safe_read_i32((const uint8_t *)dictObj + 0x20, &count) || count <= 0 || count > 256) return 0;
     if (!safe_read_i32((const uint8_t *)entries + 0x18, &maxLen) || maxLen <= 0 || maxLen > 512) return 0;
     if (count > maxLen) count = maxLen;
-    const uint8_t *base = (const uint8_t *)entries + 0x20;
+    uint8_t buf[256 * 40];
+    size_t readSz = (size_t)count * stride;
+    if (readSz > sizeof(buf)) return 0;
+    if (!safe_read_bytes((const uint8_t *)entries + 0x20, buf, readSz)) return 0;
     int n = 0;
     for (int i = 0; i < count && n < maxPlayers; i++) {
-        const uint8_t *ent = base + (size_t)i * stride;
-        int32_t hashCode = -1;
-        if (!safe_read_i32(ent + 0x00, &hashCode) || hashCode < 0) continue;
-        void *p = NULL;
-        if (!safe_read_ptr(ent + valOff, &p) || !is_player_instance(p)) continue;
+        const uint8_t *ent = buf + (size_t)i * stride;
+        int32_t hashCode = *(const int32_t *)(ent + 0x00);
+        if (hashCode < 0) continue;
+        void *p = *(void * const *)(ent + valOff);
+        if (!is_player_instance(p)) continue;
         BOOL dup = NO;
         for (int j = 0; j < n; j++) {
             if (outPlayers[j] == p) { dup = YES; break; }
@@ -1396,9 +1402,40 @@ void iris_standalone_set_streamproof(BOOL enabled) {
 
 static CGFloat g_cachedScrW = 0;
 static CGFloat g_cachedScrH = 0;
+static float g_vpMatrix[16];
+static BOOL g_hasVpMatrix = NO;
+
+static void update_vp_matrix(void *cam) {
+    g_hasVpMatrix = NO;
+    if (!cam || !fn_CameraWorldToCamInjected || !fn_CameraProjInjected) return;
+    float v[16], p[16];
+    fn_CameraWorldToCamInjected(cam, v);
+    fn_CameraProjInjected(cam, p);
+    for (int col = 0; col < 4; col++) {
+        for (int row = 0; row < 4; row++) {
+            g_vpMatrix[col * 4 + row] =
+                p[0 * 4 + row] * v[col * 4 + 0] +
+                p[1 * 4 + row] * v[col * 4 + 1] +
+                p[2 * 4 + row] * v[col * 4 + 2] +
+                p[3 * 4 + row] * v[col * 4 + 3];
+        }
+    }
+    g_hasVpMatrix = isfinite(g_vpMatrix[0]) && isfinite(g_vpMatrix[15]);
+}
 
 static BOOL w2s(void *cam, Vec3 world, CGFloat sw, CGFloat sh, CGPoint *outPt) {
-    if (!cam || !fn_WorldToScreenInjected) return NO;
+    if (!cam) return NO;
+    if (g_hasVpMatrix) {
+        float cw = g_vpMatrix[3] * world.x + g_vpMatrix[7] * world.y + g_vpMatrix[11] * world.z + g_vpMatrix[15];
+        if (cw <= 0.1f) return NO;
+        float cx = g_vpMatrix[0] * world.x + g_vpMatrix[4] * world.y + g_vpMatrix[8]  * world.z + g_vpMatrix[12];
+        float cy = g_vpMatrix[1] * world.x + g_vpMatrix[5] * world.y + g_vpMatrix[9]  * world.z + g_vpMatrix[13];
+        float invW = 1.0f / cw;
+        outPt->x = (cx * invW * 0.5f + 0.5f) * sw;
+        outPt->y = (0.5f - cy * invW * 0.5f) * sh;
+        return isfinite(outPt->x) && isfinite(outPt->y);
+    }
+    if (!fn_WorldToScreenInjected) return NO;
     Vec3 scr = {0, 0, 0};
     fn_WorldToScreenInjected(cam, &world, 2 /* MonoOrStereoscopicEye.Mono */, &scr);
     if (scr.z <= 0.1f) return NO;
@@ -1623,6 +1660,10 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
+    update_vp_matrix(cam);
+    static void *s_cachedPlayers[100];
+    static int s_cachedPCount = 0;
+    static int s_listTick = 0;
     void *players[100];
     int pCount = 0;
 
@@ -1638,6 +1679,8 @@ static BOOL g_lastInstLoot = NO;
     if (!g_diagMatch || !local || match != s_lastMatch) {
         s_lastMatch = match;
         s_findTick = 0;
+        s_listTick = 0;
+        s_cachedPCount = 0;
         s_cachedMgrMatch = NULL;
         s_cachedMgrOff = 0;
         s_trackTarget = NULL;
@@ -1652,8 +1695,13 @@ static BOOL g_lastInstLoot = NO;
     BOOL espOn = g_cfgShadow[0x5f19a8] != 0;
     BOOL aimOn = g_cfgShadow[0x5f15d8] != 0;
     if (g_diagMatch && local && (espOn || aimOn)) {
-        BOOL allowFb = ((s_findTick++ % 120) == 0);
-        pCount = collect_players_safe(match, players, 100, allowFb);
+        if ((s_listTick++ % 8) == 0 || s_cachedPCount == 0) {
+            BOOL allowFb = ((s_findTick++ % 15) == 0);
+            s_cachedPCount = collect_players_safe(match, s_cachedPlayers, 100, allowFb);
+        }
+        for (int i = 0; i < s_cachedPCount; i++) {
+            if (is_unity_alive(s_cachedPlayers[i])) players[pCount++] = s_cachedPlayers[i];
+        }
     }
     g_diagPlayers = pCount;
 
@@ -2175,7 +2223,7 @@ void iris_standalone_start(BOOL isVerified, BOOL hasFlu) {
     if (hasFlu) return;
     if (!g_espLink) {
         g_espLink = [CADisplayLink displayLinkWithTarget:[IrisStandaloneDriver class] selector:@selector(onTick:)];
-        g_espLink.preferredFramesPerSecond = 60;
+        g_espLink.preferredFramesPerSecond = 30;
         [g_espLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
 }
