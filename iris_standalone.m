@@ -1,5 +1,7 @@
 #import "iris_standalone.h"
 #import <QuartzCore/QuartzCore.h>
+#import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
@@ -1198,20 +1200,32 @@ static void iris_antiban_init(void) {
 
 #pragma mark - Standalone ESP Overlay & Frame Loop
 
-@interface IrisEspView : UIView
-@property (nonatomic, strong) CAShapeLayer *boxLayer;
-@property (nonatomic, strong) CAShapeLayer *boxInvLayer;
-@property (nonatomic, strong) CAShapeLayer *lineLayer;
-@property (nonatomic, strong) CAShapeLayer *boneLayer;
-@property (nonatomic, strong) CAShapeLayer *boneInvLayer;
-@property (nonatomic, strong) CAShapeLayer *hpBgLayer;
-@property (nonatomic, strong) CAShapeLayer *hpGreenLayer;
-@property (nonatomic, strong) CAShapeLayer *hpYellowLayer;
-@property (nonatomic, strong) CAShapeLayer *hpRedLayer;
-@property (nonatomic, strong) CAShapeLayer *fovLayer;
+#define IRIS_MTL_MAX_VERTS 16384
+
+typedef struct __attribute__((packed)) {
+    float x;
+    float y;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t a;
+} IrisMtlVert;
+
+@interface IrisEspView : MTKView <MTKViewDelegate>
+@property (nonatomic, strong) id<MTLCommandQueue> cmdQueue;
+@property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
+@property (nonatomic, strong) NSArray<id<MTLBuffer>> *vbufs;
+@property (nonatomic, strong) dispatch_semaphore_t frameSem;
+@property (nonatomic, assign) NSUInteger bufIdx;
+@property (nonatomic, assign) NSUInteger vertCount;
+@property (nonatomic, assign) IrisMtlVert *writePtr;
+@property (nonatomic, assign) float viewW;
+@property (nonatomic, assign) float viewH;
 @property (nonatomic, strong) UILabel *counterLbl;
 @property (nonatomic, strong) NSMutableArray<CATextLayer *> *textPool;
 - (CATextLayer *)textLayerAtIndex:(NSUInteger)idx;
+- (void)beginFrameWithWidth:(float)w height:(float)h;
+- (void)endFrameAndRender;
 @end
 
 @implementation IrisEspView
@@ -1219,76 +1233,64 @@ static void iris_antiban_init(void) {
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
 
 - (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    self = [super initWithFrame:frame device:dev];
     if (self) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.layer.opaque = NO;
+        self.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+        self.framebufferOnly = YES;
+        self.enableSetNeedsDisplay = NO;
+        self.paused = YES;
+        self.delegate = self;
 
-        NSDictionary *noAnim = @{@"path": [NSNull null], @"hidden": [NSNull null], @"strokeColor": [NSNull null], @"fillColor": [NSNull null], @"lineWidth": [NSNull null]};
+        if (dev) {
+            _cmdQueue = [dev newCommandQueue];
+            NSString *src =
+                @"#include <metal_stdlib>\n"
+                 "using namespace metal;\n"
+                 "struct VIn { float2 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n"
+                 "struct VOut { float4 pos [[position]]; float4 col; };\n"
+                 "vertex VOut vs_esp(VIn in [[stage_in]]) {\n"
+                 "  VOut o; o.pos = float4(in.pos, 0.0, 1.0); o.col = in.col; return o;\n"
+                 "}\n"
+                 "fragment float4 fs_esp(VOut in [[stage_in]]) { return in.col; }\n";
+            NSError *err = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+            if (lib) {
+                MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+                vd.attributes[0].format = MTLVertexFormatFloat2;
+                vd.attributes[0].offset = 0;
+                vd.attributes[0].bufferIndex = 0;
+                vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
+                vd.attributes[1].offset = 8;
+                vd.attributes[1].bufferIndex = 0;
+                vd.layouts[0].stride = sizeof(IrisMtlVert);
+                vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
 
-        _lineLayer = [CAShapeLayer layer];
-        _lineLayer.fillColor = [UIColor clearColor].CGColor;
-        _lineLayer.lineWidth = 1.2;
-        _lineLayer.drawsAsynchronously = YES;
-        _lineLayer.actions = noAnim;
-        [self.layer addSublayer:_lineLayer];
-
-        _boxLayer = [CAShapeLayer layer];
-        _boxLayer.fillColor = [UIColor clearColor].CGColor;
-        _boxLayer.lineWidth = 1.4;
-        _boxLayer.drawsAsynchronously = YES;
-        _boxLayer.actions = noAnim;
-        [self.layer addSublayer:_boxLayer];
-
-        _boxInvLayer = [CAShapeLayer layer];
-        _boxInvLayer.fillColor = [UIColor clearColor].CGColor;
-        _boxInvLayer.lineWidth = 1.4;
-        _boxInvLayer.drawsAsynchronously = YES;
-        _boxInvLayer.actions = noAnim;
-        [self.layer addSublayer:_boxInvLayer];
-
-        _boneLayer = [CAShapeLayer layer];
-        _boneLayer.fillColor = [UIColor clearColor].CGColor;
-        _boneLayer.drawsAsynchronously = YES;
-        _boneLayer.actions = noAnim;
-        [self.layer addSublayer:_boneLayer];
-
-        _boneInvLayer = [CAShapeLayer layer];
-        _boneInvLayer.fillColor = [UIColor clearColor].CGColor;
-        _boneInvLayer.drawsAsynchronously = YES;
-        _boneInvLayer.actions = noAnim;
-        [self.layer addSublayer:_boneInvLayer];
-
-        _hpBgLayer = [CAShapeLayer layer];
-        _hpBgLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.65].CGColor;
-        _hpBgLayer.drawsAsynchronously = YES;
-        _hpBgLayer.actions = noAnim;
-        [self.layer addSublayer:_hpBgLayer];
-
-        _hpGreenLayer = [CAShapeLayer layer];
-        _hpGreenLayer.fillColor = [UIColor colorWithRed:0.15f green:0.92f blue:0.28f alpha:1.0f].CGColor;
-        _hpGreenLayer.drawsAsynchronously = YES;
-        _hpGreenLayer.actions = noAnim;
-        [self.layer addSublayer:_hpGreenLayer];
-
-        _hpYellowLayer = [CAShapeLayer layer];
-        _hpYellowLayer.fillColor = [UIColor colorWithRed:0.98f green:0.80f blue:0.12f alpha:1.0f].CGColor;
-        _hpYellowLayer.drawsAsynchronously = YES;
-        _hpYellowLayer.actions = noAnim;
-        [self.layer addSublayer:_hpYellowLayer];
-
-        _hpRedLayer = [CAShapeLayer layer];
-        _hpRedLayer.fillColor = [UIColor colorWithRed:0.95f green:0.22f blue:0.22f alpha:1.0f].CGColor;
-        _hpRedLayer.drawsAsynchronously = YES;
-        _hpRedLayer.actions = noAnim;
-        [self.layer addSublayer:_hpRedLayer];
-
-        _fovLayer = [CAShapeLayer layer];
-        _fovLayer.fillColor = [UIColor clearColor].CGColor;
-        _fovLayer.lineWidth = 1.2;
-        _fovLayer.drawsAsynchronously = YES;
-        _fovLayer.actions = noAnim;
-        [self.layer addSublayer:_fovLayer];
+                MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+                pd.vertexFunction = [lib newFunctionWithName:@"vs_esp"];
+                pd.fragmentFunction = [lib newFunctionWithName:@"fs_esp"];
+                pd.vertexDescriptor = vd;
+                pd.colorAttachments[0].pixelFormat = self.colorPixelFormat;
+                pd.colorAttachments[0].blendingEnabled = YES;
+                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+                pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                _pipeline = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            }
+            NSMutableArray *bufs = [NSMutableArray arrayWithCapacity:3];
+            for (int i = 0; i < 3; i++) {
+                id<MTLBuffer> b = [dev newBufferWithLength:IRIS_MTL_MAX_VERTS * sizeof(IrisMtlVert)
+                                                 options:MTLResourceStorageModeShared];
+                if (b) [bufs addObject:b];
+            }
+            _vbufs = bufs;
+            _frameSem = dispatch_semaphore_create(3);
+        }
 
         _textPool = [NSMutableArray arrayWithCapacity:32];
 
@@ -1300,6 +1302,58 @@ static void iris_antiban_init(void) {
         [self addSubview:_counterLbl];
     }
     return self;
+}
+
+- (void)beginFrameWithWidth:(float)w height:(float)h {
+    _viewW = (w > 1.0f) ? w : 1.0f;
+    _viewH = (h > 1.0f) ? h : 1.0f;
+    _vertCount = 0;
+    _writePtr = NULL;
+    if (_vbufs.count == 0 || !_frameSem) return;
+    if (dispatch_semaphore_wait(_frameSem, DISPATCH_TIME_NOW) != 0) return;
+    _bufIdx = (_bufIdx + 1) % _vbufs.count;
+    _writePtr = (IrisMtlVert *)_vbufs[_bufIdx].contents;
+}
+
+- (void)endFrameAndRender {
+    if (!_writePtr) return;
+    [self draw];
+}
+
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
+
+- (void)drawInMTKView:(MTKView *)view {
+    (void)view;
+    if (!_writePtr) return;
+    if (!_pipeline || !_cmdQueue || _vbufs.count == 0) {
+        _writePtr = NULL;
+        dispatch_semaphore_signal(_frameSem);
+        return;
+    }
+    MTLRenderPassDescriptor *rpd = self.currentRenderPassDescriptor;
+    id<CAMetalDrawable> drawable = self.currentDrawable;
+    if (!rpd || !drawable) {
+        _writePtr = NULL;
+        dispatch_semaphore_signal(_frameSem);
+        return;
+    }
+    id<MTLCommandBuffer> cb = [_cmdQueue commandBuffer];
+    __weak dispatch_semaphore_t sem = _frameSem;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        (void)b;
+        dispatch_semaphore_t s = sem;
+        if (s) dispatch_semaphore_signal(s);
+    }];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (_vertCount > 0) {
+        [enc setRenderPipelineState:_pipeline];
+        [enc setVertexBuffer:_vbufs[_bufIdx] offset:0 atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:_vertCount];
+    }
+    [enc endEncoding];
+    [cb presentDrawable:drawable];
+    [cb commit];
+    _writePtr = NULL;
 }
 
 - (CATextLayer *)textLayerAtIndex:(NSUInteger)idx {
@@ -1662,18 +1716,10 @@ static BOOL g_lastInstLoot = NO;
     static BOOL g_hasActiveLayers = NO;
     if (!cam || !local || !g_diagMatch) {
         if (g_hasActiveLayers) {
+            [g_espView beginFrameWithWidth:(float)sw height:(float)sh];
+            [g_espView endFrameAndRender];
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            g_espView.lineLayer.path = NULL;
-            g_espView.boxLayer.path = NULL;
-            g_espView.boxInvLayer.path = NULL;
-            g_espView.boneLayer.path = NULL;
-            g_espView.boneInvLayer.path = NULL;
-            g_espView.hpBgLayer.path = NULL;
-            g_espView.hpGreenLayer.path = NULL;
-            g_espView.hpYellowLayer.path = NULL;
-            g_espView.hpRedLayer.path = NULL;
-            g_espView.fovLayer.path = NULL;
             g_espView.counterLbl.hidden = YES;
             for (CATextLayer *tl in g_espView.textPool) {
                 if (!tl.hidden) tl.hidden = YES;
@@ -1738,15 +1784,62 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    CGMutablePathRef boxPath     = (espOn && espBox) ? CGPathCreateMutable() : NULL;
-    CGMutablePathRef boxInvPath  = (espOn && espBox) ? CGPathCreateMutable() : NULL;
-    CGMutablePathRef linePath    = (espOn && espLine) ? CGPathCreateMutable() : NULL;
-    CGMutablePathRef bonePath    = (espOn && espBone) ? CGPathCreateMutable() : NULL;
-    CGMutablePathRef boneInvPath = (espOn && espBone) ? CGPathCreateMutable() : NULL;
-    CGMutablePathRef hpBgPath    = (espOn && espHealth) ? CGPathCreateMutable() : NULL;
-    CGMutablePathRef hpGreenPath = (espOn && espHealth) ? CGPathCreateMutable() : NULL;
-    CGMutablePathRef hpYellowPath= (espOn && espHealth) ? CGPathCreateMutable() : NULL;
-    CGMutablePathRef hpRedPath   = (espOn && espHealth) ? CGPathCreateMutable() : NULL;
+    BOOL needMetal = espOn || (aimOn && g_cfgShadow[slot + 0x08]);
+    if (needMetal) [g_espView beginFrameWithWidth:(float)sw height:(float)sh];
+
+    #define MTL_RGBA(arr, dr, dg, db, da, rO, gO, bO, aO) do { \
+        const float *_c = (const float *)(arr); \
+        rO = (uint8_t)(fmaxf(0.0f, fminf(1.0f, isfinite(_c[0]) ? _c[0] : (dr))) * 255.0f); \
+        gO = (uint8_t)(fmaxf(0.0f, fminf(1.0f, isfinite(_c[1]) ? _c[1] : (dg))) * 255.0f); \
+        bO = (uint8_t)(fmaxf(0.0f, fminf(1.0f, isfinite(_c[2]) ? _c[2] : (db))) * 255.0f); \
+        aO = (uint8_t)(fmaxf(0.0f, fminf(1.0f, isfinite(_c[3]) ? _c[3] : (da))) * 255.0f); \
+    } while (0)
+
+    #define MTL_TRI(x1,y1, x2,y2, x3,y3, rr,gg,bb,aa) do { \
+        if (g_espView.writePtr && g_espView.vertCount + 3 <= IRIS_MTL_MAX_VERTS) { \
+            float invW = 2.0f / g_espView.viewW, invH = 2.0f / g_espView.viewH; \
+            IrisMtlVert *vp = g_espView.writePtr + g_espView.vertCount; \
+            vp[0] = (IrisMtlVert){ (x1)*invW - 1.0f, 1.0f - (y1)*invH, rr, gg, bb, aa }; \
+            vp[1] = (IrisMtlVert){ (x2)*invW - 1.0f, 1.0f - (y2)*invH, rr, gg, bb, aa }; \
+            vp[2] = (IrisMtlVert){ (x3)*invW - 1.0f, 1.0f - (y3)*invH, rr, gg, bb, aa }; \
+            g_espView.vertCount += 3; \
+        } \
+    } while (0)
+
+    #define MTL_RECT_FILL(rx,ry, rw,rh, rr,gg,bb,aa) do { \
+        float _x0 = (rx), _y0 = (ry), _x1 = _x0 + (rw), _y1 = _y0 + (rh); \
+        MTL_TRI(_x0,_y0, _x1,_y0, _x1,_y1, rr,gg,bb,aa); \
+        MTL_TRI(_x0,_y0, _x1,_y1, _x0,_y1, rr,gg,bb,aa); \
+    } while (0)
+
+    #define MTL_LINE(ax,ay, bx,by, th, rr,gg,bb,aa) do { \
+        float _dx = (bx) - (ax), _dy = (by) - (ay); \
+        float _len = sqrtf(_dx*_dx + _dy*_dy); \
+        if (_len > 0.25f) { \
+            float _hw = ((th) * 0.5f) / _len; \
+            float _nx = -_dy * _hw, _ny = _dx * _hw; \
+            MTL_TRI((ax)+_nx,(ay)+_ny, (bx)+_nx,(by)+_ny, (bx)-_nx,(by)-_ny, rr,gg,bb,aa); \
+            MTL_TRI((ax)+_nx,(ay)+_ny, (bx)-_nx,(by)-_ny, (ax)-_nx,(ay)-_ny, rr,gg,bb,aa); \
+        } \
+    } while (0)
+
+    #define MTL_RECT_STROKE(rx,ry, rw,rh, th, rr,gg,bb,aa) do { \
+        float _x0 = (rx), _y0 = (ry), _x1 = _x0 + (rw), _y1 = _y0 + (rh); \
+        MTL_RECT_FILL(_x0, _y0, (rw), (th), rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x0, _y1 - (th), (rw), (th), rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x0, _y0, (th), (rh), rr,gg,bb,aa); \
+        MTL_RECT_FILL(_x1 - (th), _y0, (th), (rh), rr,gg,bb,aa); \
+    } while (0)
+
+    uint8_t lcR, lcG, lcB, lcA, bcR, bcG, bcB, bcA, bicR, bicG, bicB, bicA;
+    uint8_t scR, scG, scB, scA, sicR, sicG, sicB, sicA;
+    MTL_RGBA(g_cfgShadow + 0x5f19b4, 1,1,1,0.8f, lcR, lcG, lcB, lcA);
+    MTL_RGBA(g_cfgShadow + 0x5f19d4, 0.2f,1,0.4f,1, bcR, bcG, bcB, bcA);
+    MTL_RGBA(g_cfgShadow + 0x5f19e4, 1,0.25f,0.25f,1, bicR, bicG, bicB, bicA);
+    MTL_RGBA(g_cfgShadow + 0x5f19f4, 0.2f,1,0.4f,1, scR, scG, scB, scA);
+    MTL_RGBA(g_cfgShadow + 0x5f1a04, 1,0.25f,0.25f,1, sicR, sicG, sicB, sicA);
+    float boneThick = *(float *)(g_cfgShadow + 0x5f19b0);
+    if (!isfinite(boneThick) || boneThick < 0.8f) boneThick = 1.5f;
 
     int nearby = 0;
     NSUInteger usedTextLayers = 0;
@@ -1767,8 +1860,11 @@ static BOOL g_lastInstLoot = NO;
         if (ltf) get_tf_pos(ltf, &camPos);
     }
 
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
+    BOOL needTextTx = (espOn && (espNick || espDist)) || g_espView.textPool.count > 0 || !g_espView.counterLbl.hidden;
+    if (needTextTx) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+    }
 
     int32_t localTeam = -1;
     if (!safe_read_i32((const uint8_t *)local + 0x4A8, &localTeam)) localTeam = -1;
@@ -1776,6 +1872,7 @@ static BOOL g_lastInstLoot = NO;
     for (int i = 0; i < pCount; i++) {
         void *p = players[i];
         if (!is_player_instance(p) || p == local) continue;
+        if (fn_GetIsAvatarInitialized && !fn_GetIsAvatarInitialized(p)) continue;
         if (fn_IsLocalPlayer && fn_IsLocalPlayer(p)) continue;
         if (fn_IsLocalTeammate && fn_IsLocalTeammate(p)) continue;
         if (fn_FacadeIsLocalTeammate && fn_FacadeIsLocalTeammate(p)) continue;
@@ -1800,9 +1897,9 @@ static BOOL g_lastInstLoot = NO;
         if (!w2s(cam, headEspW, sw, sh, &headS) || !w2s(cam, rootW, sw, sh, &rootS)) continue;
 
         BOOL boxOnScreen = (rootS.x >= 0.0f && rootS.x <= sw && rootS.y >= 0.0f && rootS.y <= sh);
-        nearby++;
+        if (boxOnScreen || dist <= 30.0f) nearby++;
         float curHP = 200.0f, maxHP = 200.0f;
-        if (espHealth || aimOn) {
+        if ((espOn && espHealth && boxOnScreen) || aimOn) {
             curHP = fn_GetCurHP ? fn_GetCurHP(p) : 200.0f;
             maxHP = fn_GetMaxHP ? fn_GetMaxHP(p) : 200.0f;
             if (!isfinite(curHP) || curHP < 0.0f) curHP = 0.0f;
@@ -1818,48 +1915,44 @@ static BOOL g_lastInstLoot = NO;
             float boxY = (float)headS.y;
 
             if (espBox) {
-                CGMutablePathRef targetBoxPath = isVis ? boxPath : boxInvPath;
-                if (targetBoxPath) CGPathAddRect(targetBoxPath, NULL, CGRectMake(boxX, boxY, bw, bh));
+                uint8_t r = isVis ? bcR : bicR, g = isVis ? bcG : bicG, b = isVis ? bcB : bicB, a = isVis ? bcA : bicA;
+                MTL_RECT_STROKE(boxX, boxY, bw, bh, 1.4f, r, g, b, a);
             }
-            if (espLine && linePath) {
-                CGPathMoveToPoint(linePath, NULL, sw * 0.5f, 0.0f);
-                CGPathAddLineToPoint(linePath, NULL, headS.x, headS.y);
+            if (espLine) {
+                MTL_LINE((float)(sw * 0.5f), 0.0f, (float)headS.x, (float)headS.y, 1.2f, lcR, lcG, lcB, lcA);
             }
             if (espBone && fn_GetHipTF) {
                 void *hipTF = fn_GetHipTF(p);
                 Vec3 hipW = {0};
                 CGPoint hipS = {0};
                 if (hipTF && get_tf_pos(hipTF, &hipW) && w2s(cam, hipW, sw, sh, &hipS)) {
-                    CGMutablePathRef targetBonePath = isVis ? bonePath : boneInvPath;
-                    if (targetBonePath) {
-                        CGPathMoveToPoint(targetBonePath, NULL, headS.x, headS.y);
-                        CGPathAddLineToPoint(targetBonePath, NULL, hipS.x, hipS.y);
-                        void *limbTFs[4] = {
-                            fn_GetLHandTF ? fn_GetLHandTF(p) : NULL,
-                            fn_GetRHandTF ? fn_GetRHandTF(p) : NULL,
-                            fn_GetLAnkleTF ? fn_GetLAnkleTF(p) : NULL,
-                            fn_GetRAnkleTF ? fn_GetRAnkleTF(p) : NULL
-                        };
-                        for (int l = 0; l < 4; l++) {
-                            Vec3 lw = {0};
-                            CGPoint ls = {0};
-                            if (limbTFs[l] && get_tf_pos(limbTFs[l], &lw) && w2s(cam, lw, sw, sh, &ls)) {
-                                CGPathMoveToPoint(targetBonePath, NULL, hipS.x, hipS.y);
-                                CGPathAddLineToPoint(targetBonePath, NULL, ls.x, ls.y);
-                            }
+                    uint8_t r = isVis ? scR : sicR, g = isVis ? scG : sicG, b = isVis ? scB : sicB, a = isVis ? scA : sicA;
+                    MTL_LINE((float)headS.x, (float)headS.y, (float)hipS.x, (float)hipS.y, boneThick, r, g, b, a);
+                    void *limbTFs[4] = {
+                        fn_GetLHandTF ? fn_GetLHandTF(p) : NULL,
+                        fn_GetRHandTF ? fn_GetRHandTF(p) : NULL,
+                        fn_GetLAnkleTF ? fn_GetLAnkleTF(p) : NULL,
+                        fn_GetRAnkleTF ? fn_GetRAnkleTF(p) : NULL
+                    };
+                    for (int l = 0; l < 4; l++) {
+                        Vec3 lw = {0};
+                        CGPoint ls = {0};
+                        if (limbTFs[l] && get_tf_pos(limbTFs[l], &lw) && w2s(cam, lw, sw, sh, &ls)) {
+                            MTL_LINE((float)hipS.x, (float)hipS.y, (float)ls.x, (float)ls.y, boneThick, r, g, b, a);
                         }
                     }
                 }
             }
-            if (espHealth && hpBgPath) {
+            if (espHealth) {
                 float hpRatio = fmaxf(0.0f, fminf(1.0f, curHP / maxHP));
                 float barX = boxX - 5.5f;
                 float barW = 3.0f;
-                CGPathAddRect(hpBgPath, NULL, CGRectMake(barX - 0.5f, boxY - 0.5f, barW + 1.0f, bh + 1.0f));
-
+                MTL_RECT_FILL(barX - 0.5f, boxY - 0.5f, barW + 1.0f, bh + 1.0f, 0, 0, 0, 166);
                 float fillH = bh * hpRatio;
-                CGMutablePathRef hpTier = (hpRatio > 0.6f) ? hpGreenPath : ((hpRatio > 0.3f) ? hpYellowPath : hpRedPath);
-                if (hpTier) CGPathAddRect(hpTier, NULL, CGRectMake(barX, boxY + (bh - fillH), barW, fillH));
+                uint8_t hr = (hpRatio > 0.6f) ? 38 : ((hpRatio > 0.3f) ? 250 : 242);
+                uint8_t hg = (hpRatio > 0.6f) ? 235 : ((hpRatio > 0.3f) ? 204 : 56);
+                uint8_t hb = (hpRatio > 0.6f) ? 71 : ((hpRatio > 0.3f) ? 31 : 56);
+                MTL_RECT_FILL(barX, boxY + (bh - fillH), barW, fillH, hr, hg, hb, 255);
             }
             if (espNick || espDist) {
                 NSString *nick = @"";
@@ -1928,42 +2021,12 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    for (NSUInteger idx = usedTextLayers; idx < g_espView.textPool.count; idx++) {
-        CATextLayer *tl = g_espView.textPool[idx];
-        if (!tl.hidden) tl.hidden = YES;
-    }
-
-    if (espOn) {
-        g_hasActiveLayers = YES;
-        static float s_lastLc[4] = {-1,-1,-1,-1}, s_lastBc[4] = {-1,-1,-1,-1}, s_lastBic[4] = {-1,-1,-1,-1}, s_lastSc[4] = {-1,-1,-1,-1}, s_lastSic[4] = {-1,-1,-1,-1}, s_lastBoneT = -1;
-        float *lc = (float *)(g_cfgShadow + 0x5f19b4);
-        if (memcmp(s_lastLc, lc, 16) != 0) { g_espView.lineLayer.strokeColor = [UIColor colorWithRed:lc[0] green:lc[1] blue:lc[2] alpha:lc[3]].CGColor; memcpy(s_lastLc, lc, 16); }
-        g_espView.lineLayer.path = linePath;
-
-        float *bc = (float *)(g_cfgShadow + 0x5f19d4);
-        if (memcmp(s_lastBc, bc, 16) != 0) { g_espView.boxLayer.strokeColor = [UIColor colorWithRed:bc[0] green:bc[1] blue:bc[2] alpha:bc[3]].CGColor; memcpy(s_lastBc, bc, 16); }
-        g_espView.boxLayer.path = boxPath;
-
-        float *bic = (float *)(g_cfgShadow + 0x5f19e4);
-        if (memcmp(s_lastBic, bic, 16) != 0) { g_espView.boxInvLayer.strokeColor = [UIColor colorWithRed:bic[0] green:bic[1] blue:bic[2] alpha:bic[3]].CGColor; memcpy(s_lastBic, bic, 16); }
-        g_espView.boxInvLayer.path = boxInvPath;
-
-        float boneThick = *(float *)(g_cfgShadow + 0x5f19b0);
-        float *sc = (float *)(g_cfgShadow + 0x5f19f4);
-        if (memcmp(s_lastSc, sc, 16) != 0) { g_espView.boneLayer.strokeColor = [UIColor colorWithRed:sc[0] green:sc[1] blue:sc[2] alpha:sc[3]].CGColor; memcpy(s_lastSc, sc, 16); }
-        if (s_lastBoneT != boneThick) { g_espView.boneLayer.lineWidth = boneThick; g_espView.boneInvLayer.lineWidth = boneThick; s_lastBoneT = boneThick; }
-        g_espView.boneLayer.path = bonePath;
-
-        float *sic = (float *)(g_cfgShadow + 0x5f1a04);
-        if (memcmp(s_lastSic, sic, 16) != 0) { g_espView.boneInvLayer.strokeColor = [UIColor colorWithRed:sic[0] green:sic[1] blue:sic[2] alpha:sic[3]].CGColor; memcpy(s_lastSic, sic, 16); }
-        g_espView.boneInvLayer.path = boneInvPath;
-
-        g_espView.hpBgLayer.path = hpBgPath;
-        g_espView.hpGreenLayer.path = hpGreenPath;
-        g_espView.hpYellowLayer.path = hpYellowPath;
-        g_espView.hpRedLayer.path = hpRedPath;
-
-        if (g_cfgShadow[0x5f19af] && nearby > 0) {
+    if (needTextTx) {
+        for (NSUInteger idx = usedTextLayers; idx < g_espView.textPool.count; idx++) {
+            CATextLayer *tl = g_espView.textPool[idx];
+            if (!tl.hidden) tl.hidden = YES;
+        }
+        if (espOn && g_cfgShadow[0x5f19af] && nearby > 0) {
             static int s_lastNearby = -1;
             static float s_lastCc[4] = {-1,-1,-1,-1}, s_lastCsz = -1;
             float *cc = (float *)(g_cfgShadow + 0x5f1a14);
@@ -1975,50 +2038,44 @@ static BOOL g_lastInstLoot = NO;
         } else if (!g_espView.counterLbl.hidden) {
             g_espView.counterLbl.hidden = YES;
         }
+        [CATransaction commit];
+    }
+
+    if (aimOn && g_cfgShadow[slot + 0x08] && aimFov > 2.0f) {
+        uint8_t fR, fG, fB, fA;
+        MTL_RGBA(g_cfgShadow + slot + 0x0c, 1,1,1,0.5f, fR, fG, fB, fA);
+        float cX = (float)(sw * 0.5f), cY = (float)(sh * 0.5f);
+        const int segs = 48;
+        float step = (float)(2.0 * M_PI / segs);
+        float px = cX + aimFov, py = cY;
+        for (int s = 1; s <= segs; s++) {
+            float ang = s * step;
+            float nx = cX + cosf(ang) * aimFov;
+            float ny = cY + sinf(ang) * aimFov;
+            MTL_LINE(px, py, nx, ny, 1.2f, fR, fG, fB, fA);
+            px = nx; py = ny;
+        }
+    }
+
+    #undef MTL_RGBA
+    #undef MTL_TRI
+    #undef MTL_RECT_FILL
+    #undef MTL_LINE
+    #undef MTL_RECT_STROKE
+
+    if (needMetal) {
+        if (g_espView.vertCount > 0 || g_hasActiveLayers) {
+            [g_espView endFrameAndRender];
+            g_hasActiveLayers = (g_espView.vertCount > 0) || (usedTextLayers > 0) || !g_espView.counterLbl.hidden;
+        } else {
+            g_espView.writePtr = NULL;
+            if (g_espView.frameSem) dispatch_semaphore_signal(g_espView.frameSem);
+        }
     } else if (g_hasActiveLayers) {
-        g_espView.lineLayer.path = NULL;
-        g_espView.boxLayer.path = NULL;
-        g_espView.boxInvLayer.path = NULL;
-        g_espView.boneLayer.path = NULL;
-        g_espView.boneInvLayer.path = NULL;
-        g_espView.hpBgLayer.path = NULL;
-        g_espView.hpGreenLayer.path = NULL;
-        g_espView.hpYellowLayer.path = NULL;
-        g_espView.hpRedLayer.path = NULL;
-        g_espView.counterLbl.hidden = YES;
-        if (!(aimOn && g_cfgShadow[slot + 0x08])) g_hasActiveLayers = NO;
+        [g_espView beginFrameWithWidth:(float)sw height:(float)sh];
+        [g_espView endFrameAndRender];
+        g_hasActiveLayers = NO;
     }
-
-    if (boxPath) CGPathRelease(boxPath);
-    if (boxInvPath) CGPathRelease(boxInvPath);
-    if (linePath) CGPathRelease(linePath);
-    if (bonePath) CGPathRelease(bonePath);
-    if (boneInvPath) CGPathRelease(boneInvPath);
-    if (hpBgPath) CGPathRelease(hpBgPath);
-    if (hpGreenPath) CGPathRelease(hpGreenPath);
-    if (hpYellowPath) CGPathRelease(hpYellowPath);
-    if (hpRedPath) CGPathRelease(hpRedPath);
-
-    if (aimOn && g_cfgShadow[slot + 0x08]) {
-        g_hasActiveLayers = YES;
-        static float s_lastFc[4] = {-1,-1,-1,-1}, s_lastFov = -1, s_lastSw = -1, s_lastSh = -1;
-        float *fc = (float *)(g_cfgShadow + slot + 0x0c);
-        if (memcmp(s_lastFc, fc, 16) != 0) {
-            g_espView.fovLayer.strokeColor = [UIColor colorWithRed:fc[0] green:fc[1] blue:fc[2] alpha:fc[3]].CGColor;
-            memcpy(s_lastFc, fc, 16);
-        }
-        if (s_lastFov != aimFov || s_lastSw != sw || s_lastSh != sh || g_espView.fovLayer.path == NULL) {
-            CGMutablePathRef fovP = CGPathCreateMutable();
-            CGPathAddEllipseInRect(fovP, NULL, CGRectMake(sw * 0.5f - aimFov, sh * 0.5f - aimFov, aimFov * 2.0f, aimFov * 2.0f));
-            g_espView.fovLayer.path = fovP;
-            CGPathRelease(fovP);
-            s_lastFov = aimFov; s_lastSw = sw; s_lastSh = sh;
-        }
-    } else if (g_espView.fovLayer.path != NULL) {
-        g_espView.fovLayer.path = NULL;
-    }
-
-    [CATransaction commit];
 
     int32_t aimMethod = *(int32_t *)(g_cfgShadow + slot + 0x04); // 0=Camera, 1=Silent(snap-on-fire)
     if (bestTarget && local && fn_SetAimRotation &&
@@ -2106,7 +2163,7 @@ void iris_standalone_start(BOOL isVerified, BOOL hasFlu) {
     if (hasFlu) return;
     if (!g_espLink) {
         g_espLink = [CADisplayLink displayLinkWithTarget:[IrisStandaloneDriver class] selector:@selector(onTick:)];
-        g_espLink.preferredFramesPerSecond = 30;
+        g_espLink.preferredFramesPerSecond = 60;
         [g_espLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
 }

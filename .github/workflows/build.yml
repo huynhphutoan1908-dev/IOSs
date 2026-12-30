@@ -45,6 +45,8 @@ jobs:
             -framework UIKit \
             -framework CoreGraphics \
             -framework QuartzCore \
+            -framework Metal \
+            -framework MetalKit \
             -lz \
             -Wl,-install_name,@rpath/iriskeygate.dylib \
             -o iriskeygate.dylib \
