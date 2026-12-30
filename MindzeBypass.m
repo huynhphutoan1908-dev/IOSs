@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
 static BOOL hook_isAuthorized(id self, SEL _cmd) {
@@ -16,15 +17,15 @@ static void hook_performAuthorized(id self, SEL _cmd, id arg1, void (^work)(void
 }
 
 static void hook_startAuthorization2(id self, SEL _cmd, id arg1, id onRevoked) {
-    // No-op: skip UUID/key authorization
+    // No-op
 }
 
 static void hook_startAuthorization3(id self, SEL _cmd, id arg1, id onRevoked, id onTerminal) {
-    // No-op: skip UUID/key authorization
+    // No-op
 }
 
 static void hook_setNeedUUIDBlock(id self, SEL _cmd, id block) {
-    // No-op: never show "Can lay UUID thiet bi"
+    // No-op
 }
 
 static void (*orig_setContinueAuth)(id, SEL, void (^)(void)) = NULL;
@@ -34,10 +35,18 @@ static void hook_setContinueAuth(id self, SEL _cmd, void (^block)(void)) {
     }
     if (block) {
         void (^copiedBlock)(void) = [block copy];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             copiedBlock();
         });
     }
+}
+
+static id (*orig_alertWithTitle)(id, SEL, NSString *, NSString *, UIAlertControllerStyle) = NULL;
+static id hook_alertWithTitle(id self, SEL _cmd, NSString *title, NSString *message, UIAlertControllerStyle style) {
+    if (message && ([message containsString:@"UUID"] || [message containsString:@"key"])) {
+        return nil;
+    }
+    return orig_alertWithTitle(self, _cmd, title, message, style);
 }
 
 __attribute__((constructor))
@@ -59,6 +68,15 @@ static void init_mindze_bypass(void) {
 
             Method mStart3 = class_getClassMethod(apiClient, sel_registerName("startAuthorization:onRevoked:onTerminal:"));
             if (mStart3) method_setImplementation(mStart3, (IMP)hook_startAuthorization3);
+        }
+
+        Class alertCls = objc_getClass("UIAlertController");
+        if (alertCls) {
+            Method mAlert = class_getClassMethod(alertCls, sel_registerName("alertControllerWithTitle:message:preferredStyle:"));
+            if (mAlert) {
+                orig_alertWithTitle = (id (*)(id, SEL, NSString *, NSString *, UIAlertControllerStyle))method_getImplementation(mAlert);
+                method_setImplementation(mAlert, (IMP)hook_alertWithTitle);
+            }
         }
 
         unsigned int classCount = 0;
