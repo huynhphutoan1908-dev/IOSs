@@ -1306,14 +1306,38 @@ static BOOL w2s(void *cam, Vec3 world, CGFloat sw, CGFloat sh, CGPoint *outPt) {
 
 static Quat look_rotation(Vec3 from, Vec3 to) {
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
-    float len = sqrtf(dx*dx + dy*dy + dz*dz);
-    if (len < 1e-4f) return (Quat){0, 0, 0, 1};
-    dx /= len; dy /= len; dz /= len;
-    float yaw = atan2f(dx, dz);
-    float pitch = -asinf(fmaxf(-1.0f, fminf(1.0f, dy)));
-    float cy = cosf(yaw * 0.5f), sy = sinf(yaw * 0.5f);
-    float cp = cosf(pitch * 0.5f), sp = sinf(pitch * 0.5f);
-    return (Quat){ sp * cy, sy * cp, -sp * sy, cp * cy };
+    float flen = sqrtf(dx*dx + dy*dy + dz*dz);
+    if (flen <= 1e-6f) return (Quat){0, 0, 0, 1};
+    float fx = dx / flen, fy = dy / flen, fz = dz / flen;
+
+    float rlen = sqrtf(fx * fx + fz * fz);
+    float rx, ry = 0.0f, rz;
+    if (rlen <= 1e-6f) { rx = 1.0f; rz = 0.0f; }
+    else { rx = fz / rlen; rz = -fx / rlen; }
+
+    float ux = fy * rz - fz * ry;
+    float uy = fz * rx - fx * rz;
+    float uz = fx * ry - fy * rx;
+
+    float m00 = rx, m01 = ry, m02 = rz;
+    float m10 = ux, m11 = uy, m12 = uz;
+    float m20 = fx, m21 = fy, m22 = fz;
+    float trace = m00 + m11 + m22;
+    Quat q;
+    if (trace > 0.0f) {
+        float s = sqrtf(trace + 1.0f) * 2.0f;
+        q.w = 0.25f * s; q.x = (m21 - m12) / s; q.y = (m02 - m20) / s; q.z = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+        float s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
+        q.w = (m21 - m12) / s; q.x = 0.25f * s; q.y = (m01 + m10) / s; q.z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        float s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
+        q.w = (m02 - m20) / s; q.x = (m01 + m10) / s; q.y = 0.25f * s; q.z = (m12 + m21) / s;
+    } else {
+        float s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
+        q.w = (m10 - m01) / s; q.x = (m02 + m20) / s; q.y = (m12 + m21) / s; q.z = 0.25f * s;
+    }
+    return q;
 }
 
 static Quat quat_slerp(Quat a, Quat b, float t) {
@@ -1682,21 +1706,24 @@ static BOOL g_lastInstLoot = NO;
         if (!isfinite(dist) || dist > 400.0f) continue;
 
         CGPoint headS = {0}, rootS = {0};
-        if (!w2s(cam, headW, sw, sh, &headS) || !w2s(cam, rootW, sw, sh, &rootS)) continue;
+        Vec3 headEspW = headW;
+        headEspW.y += 0.15f;
+        if (!w2s(cam, headEspW, sw, sh, &headS) || !w2s(cam, rootW, sw, sh, &rootS)) continue;
 
+        BOOL boxOnScreen = (rootS.x >= 0.0f && rootS.x <= sw && rootS.y >= 0.0f && rootS.y <= sh);
         nearby++;
         float curHP = fn_GetCurHP ? fn_GetCurHP(p) : 200.0f;
         float maxHP = fn_GetMaxHP ? fn_GetMaxHP(p) : 200.0f;
         if (!isfinite(curHP) || curHP < 0.0f) curHP = 0.0f;
         if (!isfinite(maxHP) || maxHP <= 0.0f) maxHP = 200.0f;
 
-        if (espOn) {
+        if (espOn && boxOnScreen) {
             BOOL isVis = (!fn_IsVisible || fn_IsVisible(p));
-            float bh = fabsf((float)(rootS.y - headS.y)) * 1.15f;
+            float bh = fabsf((float)(rootS.y - headS.y));
             if (bh < 8.0f) bh = 8.0f;
-            float bw = bh * 0.52f;
-            float boxX = (float)headS.x - bw * 0.5f;
-            float boxY = (float)headS.y - bh * 0.1f;
+            float bw = bh * 0.5f;
+            float boxX = (float)rootS.x - bw * 0.5f;
+            float boxY = (float)headS.y;
 
             if (espBox) {
                 UIBezierPath *targetBoxPath = isVis ? boxPath : boxInvPath;
@@ -1787,9 +1814,9 @@ static BOOL g_lastInstLoot = NO;
             float fovDist = sqrtf(cx*cx + cy*cy);
             if (fovDist > aimFov) continue;
 
-            float score = fovDist;
+            float score = cx*cx + cy*cy;
             if (priorityIdx == 0) score = dist;
-            else if (priorityIdx == 2) score = curHP * 99999.0f + fminf(cx*cx + cy*cy, 100000.0f);
+            else if (priorityIdx == 2) score = curHP * 100000.0f + fminf(cx*cx + cy*cy, 99999.0f);
 
             if (score < bestScore) {
                 bestScore = score;
@@ -1864,12 +1891,36 @@ static BOOL g_lastInstLoot = NO;
 
     [CATransaction commit];
 
+    static void *s_trackTarget = NULL;
+    static Vec3 s_trackLastPos = {0, 0, 0};
+    static double s_trackLastTime = 0.0;
+
     int32_t aimMethod = *(int32_t *)(g_cfgShadow + slot + 0x04); // 0=Camera, 1=Silent(snap-on-fire)
     if (bestTarget && local && fn_SetAimRotation &&
         isfinite(bestBonePos.x) && isfinite(bestBonePos.y) && isfinite(bestBonePos.z) &&
         fabsf(bestBonePos.x) < 10000.0f && fabsf(bestBonePos.y) < 10000.0f && fabsf(bestBonePos.z) < 10000.0f &&
         (fabsf(bestBonePos.x) > 0.01f || fabsf(bestBonePos.y) > 0.01f || fabsf(bestBonePos.z) > 0.01f)) {
-        Quat targetQ = look_rotation(camPos, bestBonePos);
+        double nowT = CFAbsoluteTimeGetCurrent();
+        Vec3 aimTargetPos = bestBonePos;
+        if (s_trackTarget == bestTarget) {
+            double vdt = nowT - s_trackLastTime;
+            if (vdt > 0.002 && vdt < 0.25) {
+                float vx = (bestBonePos.x - s_trackLastPos.x) / (float)vdt;
+                float vy = (bestBonePos.y - s_trackLastPos.y) / (float)vdt;
+                float vz = (bestBonePos.z - s_trackLastPos.z) / (float)vdt;
+                float vmag = sqrtf(vx*vx + vy*vy + vz*vz);
+                if (isfinite(vmag) && vmag > 0.1f && vmag < 25.0f) {
+                    aimTargetPos.x += vx * 0.035f;
+                    aimTargetPos.y += vy * 0.02f;
+                    aimTargetPos.z += vz * 0.035f;
+                }
+            }
+        }
+        s_trackTarget = bestTarget;
+        s_trackLastPos = bestBonePos;
+        s_trackLastTime = nowT;
+
+        Quat targetQ = look_rotation(camPos, aimTargetPos);
         if (aimMethod == 1) {
             BOOL firing = fn_IsFiring ? fn_IsFiring(local) : NO;
             if (firing) {
@@ -1884,9 +1935,12 @@ static BOOL g_lastInstLoot = NO;
                 __atomic_store_n(&g_hookAimPending, 0, __ATOMIC_RELEASE);
             }
         } else {
-            if (aimSmooth > 0.01f && aimSmooth < 0.85f && fn_GetAimRotation) {
+            float dt = (float)(link.targetTimestamp - link.timestamp);
+            if (!isfinite(dt) || dt <= 0.0f || dt > 0.1f) dt = 1.0f / 30.0f;
+            if (aimSmooth > 0.01f && aimSmooth < 0.90f && fn_GetAimRotation) {
+                float t = 1.0f - powf(1.0f - aimSmooth, dt * 60.0f);
                 Quat curQ = fn_GetAimRotation(local);
-                targetQ = quat_slerp(curQ, targetQ, aimSmooth);
+                targetQ = quat_slerp(curQ, targetQ, t);
             }
             g_hookAimLocal = local;
             g_hookAimQuat = targetQ;
@@ -1897,7 +1951,8 @@ static BOOL g_lastInstLoot = NO;
             }
         }
     } else if (g_cfgShadow[0x5f1a58] && local && fn_SetAimRotation) {
-        __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
+        s_trackTarget = NULL;
+        __atomic_store_n(&g_hookAimPending, 0, __ATOMIC_RELEASE);
         // Spinbot (0x5f1a58 + SpinSpeed 0x5f1a5c in deg/s)
         float spinSpeed = *(float *)(g_cfgShadow + 0x5f1a5c);
         if (!isfinite(spinSpeed)) spinSpeed = 720.0f;
