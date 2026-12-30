@@ -211,8 +211,7 @@ static Quat g_hookAimQuat = {0, 0, 0, 1};
 static void hook_MJG_LateUpdate(void *self, void *methodInfo) {
     if (orig_MJG_LateUpdate) orig_MJG_LateUpdate(self, methodInfo);
     if (__atomic_load_n(&g_hookAimPending, __ATOMIC_ACQUIRE) && is_unity_alive(g_hookAimLocal) && fn_SetAimRotation) {
-        *(Quat *)((uint8_t *)g_hookAimLocal + 0x68c) = g_hookAimQuat;
-        fn_SetAimRotation(g_hookAimLocal, g_hookAimQuat, NO);
+        fn_SetAimRotation(g_hookAimLocal, g_hookAimQuat, YES);
     }
 }
 
@@ -1483,13 +1482,21 @@ static BOOL g_lastInstLoot = NO;
     }
     void *cam = resolve_camera_safe();
     g_diagCam = (cam != NULL);
-    if (cam && fn_CameraSetAspect && g_cfgShadow[0x5f1a53]) {
-        float ratio = *(float *)(g_cfgShadow + 0x5f1a54);
-        if (ratio >= 1.0f && ratio <= 2.5f) fn_CameraSetAspect(cam, ratio);
-    }
-
     CGFloat sw = g_espView.bounds.size.width;
     CGFloat sh = g_espView.bounds.size.height;
+    static BOOL g_lastAspect = NO;
+    if (cam && fn_CameraSetAspect) {
+        if (g_cfgShadow[0x5f1a53]) {
+            float ratio = *(float *)(g_cfgShadow + 0x5f1a54);
+            if (ratio >= 1.0f && ratio <= 2.5f) {
+                fn_CameraSetAspect(cam, ratio);
+                g_lastAspect = YES;
+            }
+        } else if (g_lastAspect && sw > 0 && sh > 0) {
+            fn_CameraSetAspect(cam, (float)(sw / sh));
+            g_lastAspect = NO;
+        }
+    }
 
     void *match = fn_CurrentMatch();
     g_diagMatch = is_valid_ptr(match);
@@ -1531,9 +1538,9 @@ static BOOL g_lastInstLoot = NO;
         void *attrs = fn_GetAttributes(local);
         if (attrs && (uintptr_t)attrs > 0x100000) {
             if (noSpreadOn) {
-                if (fn_AttrSetScatterRate) fn_AttrSetScatterRate(attrs, 0.15f);
-                if (fn_AttrSetScatterRateSighting) fn_AttrSetScatterRateSighting(attrs, 0.15f);
-                if (fn_AttrSetStreetBoyScatter) fn_AttrSetStreetBoyScatter(attrs, 0.15f);
+                if (fn_AttrSetScatterRate) fn_AttrSetScatterRate(attrs, 0.0f);
+                if (fn_AttrSetScatterRateSighting) fn_AttrSetScatterRateSighting(attrs, 0.0f);
+                if (fn_AttrSetStreetBoyScatter) fn_AttrSetStreetBoyScatter(attrs, 0.0f);
                 g_lastNoSpread = YES;
             } else if (g_lastNoSpread) {
                 if (fn_AttrSetScatterRate) fn_AttrSetScatterRate(attrs, 1.0f);
@@ -1681,6 +1688,10 @@ static BOOL g_lastInstLoot = NO;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
 
+    static void *s_trackTarget = NULL;
+    static Vec3 s_trackLastPos = {0, 0, 0};
+    static double s_trackLastTime = 0.0;
+
     int localTeam = is_player_instance(local) ? *(int32_t *)((uint8_t *)local + 0x4A8) : -1;
     if (localTeam < 0 && local && fn_GetTeamIndex) localTeam = fn_GetTeamIndex(local);
     for (int i = 0; i < pCount; i++) {
@@ -1691,7 +1702,6 @@ static BOOL g_lastInstLoot = NO;
         if (fn_FacadeIsLocalTeammate && fn_FacadeIsLocalTeammate(p)) continue;
         int pTeam = *(int32_t *)((uint8_t *)p + 0x4A8);
         if (localTeam >= 0 && pTeam == localTeam) continue;
-        if (fn_GetIsDieing && fn_GetIsDieing(p)) continue;
         if (fn_GetIsDead && fn_GetIsDead(p)) continue;
 
         void *headTF = fn_GetHeadTF ? fn_GetHeadTF(p) : NULL;
@@ -1804,6 +1814,7 @@ static BOOL g_lastInstLoot = NO;
 
         if (aimOn && g_cfgShadow[slot + 0x01] && triggerActive && curHP > 0.0f && dist >= 0.5f && dist <= aimMaxDist) {
             if (g_cfgShadow[slot + 0x1c] && fn_IsVisible && !fn_IsVisible(p)) continue;
+            if (g_cfgShadow[slot + 0x1d] && fn_GetIsDieing && fn_GetIsDieing(p)) continue;
             if (g_cfgShadow[slot + 0x1e] && fn_IsInVehicle && fn_IsInVehicle(p)) continue;
 
             Vec3 targetW = resolve_hitbox_pos(p, hitboxIdx, cam, sw, sh, headW, rootW);
@@ -1817,6 +1828,7 @@ static BOOL g_lastInstLoot = NO;
             float score = cx*cx + cy*cy;
             if (priorityIdx == 0) score = dist;
             else if (priorityIdx == 2) score = curHP * 100000.0f + fminf(cx*cx + cy*cy, 99999.0f);
+            if (g_cfgShadow[slot + 0x1f] && p == s_trackTarget) score = -1.0f;
 
             if (score < bestScore) {
                 bestScore = score;
@@ -1891,10 +1903,6 @@ static BOOL g_lastInstLoot = NO;
 
     [CATransaction commit];
 
-    static void *s_trackTarget = NULL;
-    static Vec3 s_trackLastPos = {0, 0, 0};
-    static double s_trackLastTime = 0.0;
-
     int32_t aimMethod = *(int32_t *)(g_cfgShadow + slot + 0x04); // 0=Camera, 1=Silent(snap-on-fire)
     if (bestTarget && local && fn_SetAimRotation &&
         isfinite(bestBonePos.x) && isfinite(bestBonePos.y) && isfinite(bestBonePos.z) &&
@@ -1920,7 +1928,13 @@ static BOOL g_lastInstLoot = NO;
         s_trackLastPos = bestBonePos;
         s_trackLastTime = nowT;
 
-        Quat targetQ = look_rotation(camPos, aimTargetPos);
+        Vec3 aimOrigin = camPos;
+        void *localHeadTF = fn_GetHeadTF ? fn_GetHeadTF(local) : NULL;
+        if (is_valid_ptr(localHeadTF)) {
+            Vec3 lh = {0};
+            if (get_tf_pos(localHeadTF, &lh)) aimOrigin = lh;
+        }
+        Quat targetQ = look_rotation(aimOrigin, aimTargetPos);
         if (aimMethod == 1) {
             BOOL firing = fn_IsFiring ? fn_IsFiring(local) : NO;
             if (firing) {
@@ -1928,8 +1942,7 @@ static BOOL g_lastInstLoot = NO;
                 g_hookAimQuat = targetQ;
                 __atomic_store_n(&g_hookAimPending, 1, __ATOMIC_RELEASE);
                 if (is_unity_alive(local)) {
-                    *(Quat *)((uint8_t *)local + 0x68c) = targetQ;
-                    fn_SetAimRotation(local, targetQ, NO);
+                    fn_SetAimRotation(local, targetQ, YES);
                 }
             } else {
                 __atomic_store_n(&g_hookAimPending, 0, __ATOMIC_RELEASE);
@@ -1937,17 +1950,16 @@ static BOOL g_lastInstLoot = NO;
         } else {
             float dt = (float)(link.targetTimestamp - link.timestamp);
             if (!isfinite(dt) || dt <= 0.0f || dt > 0.1f) dt = 1.0f / 30.0f;
-            if (aimSmooth > 0.01f && aimSmooth < 0.90f && fn_GetAimRotation) {
-                float t = 1.0f - powf(1.0f - aimSmooth, dt * 60.0f);
-                Quat curQ = fn_GetAimRotation(local);
+            if (aimSmooth > 0.01f && (orig_GetAimRotation || fn_GetAimRotation)) {
+                float t = 1.0f - powf(fminf(0.99f, aimSmooth), dt * 60.0f);
+                Quat curQ = orig_GetAimRotation ? orig_GetAimRotation(local, NULL) : fn_GetAimRotation(local);
                 targetQ = quat_slerp(curQ, targetQ, t);
             }
             g_hookAimLocal = local;
             g_hookAimQuat = targetQ;
             __atomic_store_n(&g_hookAimPending, 1, __ATOMIC_RELEASE);
             if (is_unity_alive(local)) {
-                *(Quat *)((uint8_t *)local + 0x68c) = targetQ;
-                fn_SetAimRotation(local, targetQ, NO);
+                fn_SetAimRotation(local, targetQ, YES);
             }
         }
     } else if (g_cfgShadow[0x5f1a58] && local && fn_SetAimRotation) {
