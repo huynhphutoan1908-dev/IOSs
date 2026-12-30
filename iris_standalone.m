@@ -36,6 +36,7 @@ static void init_default_cfg(void) {
     for (int i = 0; i < 10; i++) {
         uintptr_t s = 0x5f15e8 + (uintptr_t)i * 0x3c;
         g_cfgShadow[s + 0x01] = 1; // Enabled
+        g_cfgShadow[s + 0x08] = 1; // Draw FOV circle
         float *fovCol = (float *)(g_cfgShadow + s + 0x0c);
         fovCol[0] = 1.0f; fovCol[1] = 1.0f; fovCol[2] = 1.0f; fovCol[3] = 1.0f;
         g_cfgShadow[s + 0x1c] = 1; // Ignore invisible
@@ -1206,131 +1207,87 @@ static void iris_antiban_init(void) {
 
 #pragma mark - Standalone ESP Overlay & Frame Loop
 
-static FluoriteDrawList *g_snapDL[2] = {NULL, NULL};
-static volatile int g_activeSnap = 0;
-static int g_writeBackIdx = 1;
-static float g_fluViewW = 1.0f;
-static float g_fluViewH = 1.0f;
+static FluoriteDrawList *g_espDL = NULL;
 
-static FluoriteDrawList *mtl_begin_snapshot(float w, float h) {
-    g_fluViewW = (w > 1.0f) ? w : 1.0f;
-    g_fluViewH = (h > 1.0f) ? h : 1.0f;
-    g_writeBackIdx = 1 - __atomic_load_n(&g_activeSnap, __ATOMIC_RELAXED);
-    if (!g_snapDL[g_writeBackIdx]) g_snapDL[g_writeBackIdx] = fluorite_drawlist_create();
-    if (g_snapDL[g_writeBackIdx]) fluorite_drawlist_reset(g_snapDL[g_writeBackIdx]);
-    return g_snapDL[g_writeBackIdx];
+@interface IrisEspView : MTKView <MTKViewDelegate>
+@property (nonatomic, strong) FluoriteEspRenderer *fluRenderer;
+@end
+
+@implementation IrisEspView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event { return NO; }
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    self = [super initWithFrame:frame device:dev];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.layer.opaque = NO;
+        self.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+        self.framebufferOnly = YES;
+        self.enableSetNeedsDisplay = NO;
+        self.paused = YES;
+        self.delegate = self;
+        if (dev) {
+            _fluRenderer = [[FluoriteEspRenderer alloc] initWithDevice:dev pixelFormat:self.colorPixelFormat];
+        }
+    }
+    return self;
 }
 
-static void mtl_publish_snapshot(void) {
-    __atomic_store_n(&g_activeSnap, g_writeBackIdx, __ATOMIC_RELEASE);
-}
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { (void)view; (void)size; }
 
-static void mtl_clear_snapshot(void) {
-    int back = 1 - __atomic_load_n(&g_activeSnap, __ATOMIC_RELAXED);
-    if (g_snapDL[back]) fluorite_drawlist_reset(g_snapDL[back]);
-    __atomic_store_n(&g_activeSnap, back, __ATOMIC_RELEASE);
+- (void)drawInMTKView:(MTKView *)view {
+    if (!view || !_fluRenderer || !g_espDL) return;
+    MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
+    id<CAMetalDrawable> drawable = view.currentDrawable;
+    if (!rpd || !drawable) return;
+    CGFloat scale = view.contentScaleFactor;
+    if (!(scale > 0.0)) scale = [UIScreen mainScreen].scale;
+    [_fluRenderer renderDrawList:g_espDL
+                    viewportSize:view.bounds.size
+                    backingScale:scale
+                  renderPassDesc:rpd
+                        drawable:drawable];
 }
+@end
 
+static IrisEspView *g_espView = nil;
 static CADisplayLink *g_espLink = nil;
 static BOOL g_saVerified = NO;
 static BOOL g_saHasFlu = NO;
 static BOOL g_saStreamproof = YES;
 
-static FluoriteEspRenderer *g_fluRenderer = nil;
-static MTLPixelFormat g_fluPixFmt = MTLPixelFormatInvalid;
-static __thread BOOL t_inPresent = NO;
+static FluoriteDrawList *mtl_begin_snapshot(float w, float h) {
+    (void)w; (void)h;
+    if (!g_espDL) g_espDL = fluorite_drawlist_create();
+    if (g_espDL) fluorite_drawlist_reset(g_espDL);
+    return g_espDL;
+}
 
-static void (*orig_presentDrawable)(id self, SEL _cmd, id<MTLDrawable> drawable) = NULL;
-static void (*orig_presentDrawableAtTime)(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval t) = NULL;
-static void (*orig_presentDrawableAfterMin)(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval d) = NULL;
-
-static void iris_encode_esp_on_drawable(id<MTLCommandBuffer> cb, id<MTLDrawable> drawable) {
-    if (!g_saVerified || g_saHasFlu || !cb || !drawable) return;
-    if (![drawable respondsToSelector:@selector(texture)]) return;
-    id<MTLTexture> tex = ((id<CAMetalDrawable>)drawable).texture;
-    if (!tex) return;
-    if ((tex.usage & MTLTextureUsageRenderTarget) == 0) return;
-    if (tex.width < 300 || tex.height < 300) return;
-
-    int idx = __atomic_load_n(&g_activeSnap, __ATOMIC_ACQUIRE);
-    FluoriteDrawList *dl = g_snapDL[idx];
-    if (!dl || fluorite_drawlist_command_count(dl) == 0) return;
-
-    id<MTLDevice> dev = cb.device;
-    if (!dev) return;
-
-    @synchronized([NSProcessInfo processInfo]) {
-        if (!g_fluRenderer || g_fluRenderer.device != dev || g_fluPixFmt != tex.pixelFormat) {
-            g_fluRenderer = [[FluoriteEspRenderer alloc] initWithDevice:dev pixelFormat:tex.pixelFormat];
-            g_fluPixFmt = tex.pixelFormat;
-        }
-        if (!g_fluRenderer) return;
-        CGFloat vw = (g_fluViewW > 1.0f) ? (CGFloat)g_fluViewW : (CGFloat)tex.width;
-        CGFloat vh = (g_fluViewH > 1.0f) ? (CGFloat)g_fluViewH : (CGFloat)tex.height;
-        CGFloat scale = (CGFloat)tex.width / fmax(1.0, vw);
-        [g_fluRenderer encodeDrawList:dl
-                         viewportSize:CGSizeMake(vw, vh)
-                         backingScale:scale
-                    intoCommandBuffer:cb
-                              texture:tex];
+static void mtl_publish_snapshot(void) {
+    if (g_espView && !g_espView.hidden) {
+        [g_espView draw];
     }
 }
 
-static void hook_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
-    if (!t_inPresent) {
-        t_inPresent = YES;
-        iris_encode_esp_on_drawable((id<MTLCommandBuffer>)self, drawable);
-        if (orig_presentDrawable) orig_presentDrawable(self, _cmd, drawable);
-        t_inPresent = NO;
-    } else if (orig_presentDrawable) {
-        orig_presentDrawable(self, _cmd, drawable);
+static void mtl_clear_snapshot(void) {
+    if (g_espDL) fluorite_drawlist_reset(g_espDL);
+    if (g_espView && !g_espView.hidden) {
+        [g_espView draw];
     }
-}
-
-static void hook_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval t) {
-    if (!t_inPresent) {
-        t_inPresent = YES;
-        iris_encode_esp_on_drawable((id<MTLCommandBuffer>)self, drawable);
-        if (orig_presentDrawableAtTime) orig_presentDrawableAtTime(self, _cmd, drawable, t);
-        t_inPresent = NO;
-    } else if (orig_presentDrawableAtTime) {
-        orig_presentDrawableAtTime(self, _cmd, drawable, t);
-    }
-}
-
-static void hook_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval d) {
-    if (!t_inPresent) {
-        t_inPresent = YES;
-        iris_encode_esp_on_drawable((id<MTLCommandBuffer>)self, drawable);
-        if (orig_presentDrawableAfterMin) orig_presentDrawableAfterMin(self, _cmd, drawable, d);
-        t_inPresent = NO;
-    } else if (orig_presentDrawableAfterMin) {
-        orig_presentDrawableAfterMin(self, _cmd, drawable, d);
-    }
-}
-
-static void iris_metal_hook_init(void) {
-    static BOOL s_hooked = NO;
-    if (s_hooked) return;
-    s_hooked = YES;
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (!dev) return;
-    id<MTLCommandQueue> q = [dev newCommandQueue];
-    id<MTLCommandBuffer> tmp = [q commandBuffer];
-    if (!tmp) return;
-    Class cbCls = object_getClass(tmp);
-    if (!cbCls) return;
-
-    Method m1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
-    if (m1) orig_presentDrawable = (void (*)(id, SEL, id<MTLDrawable>))method_setImplementation(m1, (IMP)hook_presentDrawable);
-    Method m2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:atTime:));
-    if (m2) orig_presentDrawableAtTime = (void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))method_setImplementation(m2, (IMP)hook_presentDrawableAtTime);
-    Method m3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
-    if (m3) orig_presentDrawableAfterMin = (void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))method_setImplementation(m3, (IMP)hook_presentDrawableAfterMin);
 }
 
 void iris_standalone_set_streamproof(BOOL enabled) {
     g_saStreamproof = enabled;
+    if (g_espView) {
+        SEL sel = NSSelectorFromString(@"setDisableUpdateMask:");
+        if ([g_espView.layer respondsToSelector:sel]) {
+            ((void (*)(id, SEL, uint32_t))objc_msgSend)(g_espView.layer, sel, enabled ? 0x12 : 0);
+        }
+    }
 }
 
 static CGFloat g_cachedScrW = 0;
@@ -1525,6 +1482,7 @@ static BOOL g_lastInstLoot = NO;
         __atomic_store_n(&g_hookAimPending, NO, __ATOMIC_RELEASE);
         g_hookAimLocal = NULL;
         mtl_clear_snapshot();
+        if (g_espView) g_espView.hidden = YES;
         return;
     }
     init_default_cfg();
@@ -1539,6 +1497,14 @@ static BOOL g_lastInstLoot = NO;
         }
     }
     if (!win) return;
+
+    if (!g_espView) {
+        g_espView = [[IrisEspView alloc] initWithFrame:win.bounds];
+        g_espView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [win insertSubview:g_espView atIndex:1];
+        iris_standalone_set_streamproof(g_cfgShadow[0x5f1a68] != 0);
+    }
+    g_espView.hidden = NO;
 
     if (!resolve_il2cpp()) return;
 
@@ -2116,7 +2082,6 @@ void iris_standalone_start(BOOL isVerified, BOOL hasFlu) {
     init_default_cfg();
     iris_antiban_init();
     if (hasFlu) return;
-    iris_metal_hook_init();
     if (!g_espLink) {
         g_espLink = [CADisplayLink displayLinkWithTarget:[IrisStandaloneDriver class] selector:@selector(onTick:)];
         g_espLink.preferredFramesPerSecond = 60;
