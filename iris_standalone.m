@@ -223,6 +223,8 @@ static Quat hook_GetAimRotation(void *player, void *methodInfo) {
     return orig_GetAimRotation ? orig_GetAimRotation(player, methodInfo) : (Quat){0, 0, 0, 1};
 }
 
+static void hook_noop_void(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; }
+
 static BOOL resolve_il2cpp(void) {
     if (g_il2cppReady) return YES;
 
@@ -361,6 +363,19 @@ static BOOL resolve_il2cpp(void) {
     }
     fn_TransformGetPosInjected = method_ptr(clsTf, "get_position_Injected", 1);
     fn_RenderSettingsSetFog = clsRS ? method_ptr(clsRS, "set_fog", 1) : NULL;
+
+    void *clsEvt = find_class_in_domain("COW", "EventLogger");
+    if (clsEvt && p_il2cpp_class_get_method_from_name) {
+        const char *repNames[2] = { "LogReportCheat", "LogReportCheatInHistory" };
+        for (int i = 0; i < 2; i++) {
+            for (int argc = 0; argc <= 4; argc++) {
+                void *mRep = p_il2cpp_class_get_method_from_name(clsEvt, repNames[i], argc);
+                if (mRep && *(void **)mRep && *(void **)mRep != (void *)hook_noop_void) {
+                    *(void **)mRep = (void *)hook_noop_void;
+                }
+            }
+        }
+    }
 
     g_il2cppReady = (fn_CurrentMatch && fn_CameraMain && fn_WorldToScreenInjected && fn_TransformGetPosInjected);
     return g_il2cppReady;
@@ -781,13 +796,126 @@ static void iris_stage_fluorite_zip(void) {
     }];
 }
 
+static uint32_t (*orig_dyld_image_count)(void) = NULL;
 static const char *(*orig_dyld_get_image_name)(uint32_t image_index) = NULL;
-static const char *hook_dyld_get_image_name(uint32_t image_index) {
-    const char *n = orig_dyld_get_image_name ? orig_dyld_get_image_name(image_index) : NULL;
-    if (is_hidden_path_or_dylib(n)) {
-        return "/usr/lib/libSystem.B.dylib";
+static const struct mach_header *(*orig_dyld_get_image_header)(uint32_t image_index) = NULL;
+static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t image_index) = NULL;
+static void (*orig_dyld_register_func_for_add_image)(void (*func)(const struct mach_header *, intptr_t)) = NULL;
+static int (*orig_dladdr)(const void *addr, Dl_info *info) = NULL;
+static int (*orig_sysctlbyname)(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) = NULL;
+static int (*orig_openat)(int fd, const char *path, int oflag, ...) = NULL;
+
+static uint32_t map_dyld_index(uint32_t logical_idx) {
+    uint32_t total = orig_dyld_image_count ? orig_dyld_image_count() : _dyld_image_count();
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < total; i++) {
+        const char *n = orig_dyld_get_image_name ? orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
+        if (is_hidden_path_or_dylib(n)) continue;
+        if (seen == logical_idx) return i;
+        seen++;
     }
-    return n;
+    return UINT32_MAX;
+}
+
+static uint32_t hook_dyld_image_count(void) {
+    uint32_t total = orig_dyld_image_count ? orig_dyld_image_count() : _dyld_image_count();
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < total; i++) {
+        const char *n = orig_dyld_get_image_name ? orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
+        if (!is_hidden_path_or_dylib(n)) cnt++;
+    }
+    return cnt;
+}
+
+static const char *hook_dyld_get_image_name(uint32_t image_index) {
+    uint32_t real_i = map_dyld_index(image_index);
+    if (real_i == UINT32_MAX) return NULL;
+    return orig_dyld_get_image_name ? orig_dyld_get_image_name(real_i) : NULL;
+}
+
+static const struct mach_header *hook_dyld_get_image_header(uint32_t image_index) {
+    uint32_t real_i = map_dyld_index(image_index);
+    if (real_i == UINT32_MAX) return NULL;
+    return orig_dyld_get_image_header ? orig_dyld_get_image_header(real_i) : NULL;
+}
+
+static intptr_t hook_dyld_get_image_vmaddr_slide(uint32_t image_index) {
+    uint32_t real_i = map_dyld_index(image_index);
+    if (real_i == UINT32_MAX) return 0;
+    return orig_dyld_get_image_vmaddr_slide ? orig_dyld_get_image_vmaddr_slide(real_i) : 0;
+}
+
+static void (*g_userAddImageCbs[16])(const struct mach_header *, intptr_t);
+static int g_userAddImageCbCount = 0;
+static void hook_dyld_add_image_trampoline(const struct mach_header *mh, intptr_t slide) {
+    if (!mh) return;
+    uint32_t total = orig_dyld_image_count ? orig_dyld_image_count() : _dyld_image_count();
+    for (uint32_t i = 0; i < total; i++) {
+        const struct mach_header *ih = orig_dyld_get_image_header ? orig_dyld_get_image_header(i) : _dyld_get_image_header(i);
+        if (ih == mh) {
+            const char *n = orig_dyld_get_image_name ? orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
+            if (is_hidden_path_or_dylib(n)) return;
+            break;
+        }
+    }
+    for (int k = 0; k < g_userAddImageCbCount; k++) {
+        if (g_userAddImageCbs[k]) g_userAddImageCbs[k](mh, slide);
+    }
+}
+
+static void hook_dyld_register_func_for_add_image(void (*func)(const struct mach_header *, intptr_t)) {
+    if (!func) return;
+    uint32_t total = orig_dyld_image_count ? orig_dyld_image_count() : _dyld_image_count();
+    for (uint32_t i = 0; i < total; i++) {
+        const char *n = orig_dyld_get_image_name ? orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
+        if (is_hidden_path_or_dylib(n)) continue;
+        const struct mach_header *mh = orig_dyld_get_image_header ? orig_dyld_get_image_header(i) : _dyld_get_image_header(i);
+        intptr_t sl = orig_dyld_get_image_vmaddr_slide ? orig_dyld_get_image_vmaddr_slide(i) : _dyld_get_image_vmaddr_slide(i);
+        if (mh) func(mh, sl);
+    }
+    if (g_userAddImageCbCount < 16) {
+        BOOL first = (g_userAddImageCbCount == 0);
+        g_userAddImageCbs[g_userAddImageCbCount++] = func;
+        if (first && orig_dyld_register_func_for_add_image) {
+            orig_dyld_register_func_for_add_image(hook_dyld_add_image_trampoline);
+        }
+    }
+}
+
+static int hook_dladdr(const void *addr, Dl_info *info) {
+    int r = orig_dladdr ? orig_dladdr(addr, info) : 0;
+    if (r != 0 && info && info->dli_fname && is_hidden_path_or_dylib(info->dli_fname)) {
+        info->dli_fname = "/usr/lib/system/libdyld.dylib";
+        info->dli_sname = "_dyld_get_image_name";
+    }
+    return r;
+}
+
+static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    int ret = orig_sysctlbyname ? orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : -1;
+    if (ret == 0 && name && strstr(name, "proc") && oldp && oldlenp && *oldlenp >= sizeof(struct kinfo_proc)) {
+        struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
+        kp->kp_proc.p_flag &= ~P_TRACED;
+    }
+    return ret;
+}
+
+static int hook_openat(int fd, const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_hidden_path_or_dylib(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    char rbuf[1024];
+    const char *rp = redirect_clean_path(path, rbuf, sizeof(rbuf));
+    if (!orig_openat) return -1;
+    return (oflag & O_CREAT) ? orig_openat(fd, rp, oflag, mode) : orig_openat(fd, rp, oflag);
 }
 
 static int (*orig_sysctl)(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) = NULL;
@@ -1002,13 +1130,20 @@ static void iris_antiban_init(void) {
     if (bep) orig_executablePath = (NSString *(*)(id, SEL))method_setImplementation(bep, (IMP)hook_executablePath);
 
     IrisRebind rebinds[] = {
-        { "_dyld_get_image_name", (void *)hook_dyld_get_image_name, (void **)&orig_dyld_get_image_name },
-        { "sysctl",               (void *)hook_sysctl,               (void **)&orig_sysctl },
-        { "access",               (void *)hook_access,               (void **)&orig_access },
-        { "stat",                 (void *)hook_stat,                 (void **)&orig_stat },
-        { "lstat",                (void *)hook_lstat,                (void **)&orig_lstat },
-        { "open",                 (void *)hook_open,                 (void **)&orig_open },
-        { "fopen",                (void *)hook_fopen,                (void **)&orig_fopen },
+        { "_dyld_image_count",                    (void *)hook_dyld_image_count,                    (void **)&orig_dyld_image_count },
+        { "_dyld_get_image_name",                 (void *)hook_dyld_get_image_name,                 (void **)&orig_dyld_get_image_name },
+        { "_dyld_get_image_header",               (void *)hook_dyld_get_image_header,               (void **)&orig_dyld_get_image_header },
+        { "_dyld_get_image_vmaddr_slide",         (void *)hook_dyld_get_image_vmaddr_slide,         (void **)&orig_dyld_get_image_vmaddr_slide },
+        { "_dyld_register_func_for_add_image",    (void *)hook_dyld_register_func_for_add_image,    (void **)&orig_dyld_register_func_for_add_image },
+        { "dladdr",                               (void *)hook_dladdr,                               (void **)&orig_dladdr },
+        { "sysctl",                               (void *)hook_sysctl,                               (void **)&orig_sysctl },
+        { "sysctlbyname",                         (void *)hook_sysctlbyname,                         (void **)&orig_sysctlbyname },
+        { "access",                               (void *)hook_access,                               (void **)&orig_access },
+        { "stat",                                 (void *)hook_stat,                                 (void **)&orig_stat },
+        { "lstat",                                (void *)hook_lstat,                                (void **)&orig_lstat },
+        { "open",                                 (void *)hook_open,                                 (void **)&orig_open },
+        { "openat",                               (void *)hook_openat,                               (void **)&orig_openat },
+        { "fopen",                                (void *)hook_fopen,                                (void **)&orig_fopen },
     };
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; i++) {
@@ -1372,9 +1507,9 @@ static BOOL g_lastInstLoot = NO;
         void *attrs = fn_GetAttributes(local);
         if (attrs && (uintptr_t)attrs > 0x100000) {
             if (noSpreadOn) {
-                if (fn_AttrSetScatterRate) fn_AttrSetScatterRate(attrs, 0.0f);
-                if (fn_AttrSetScatterRateSighting) fn_AttrSetScatterRateSighting(attrs, 0.0f);
-                if (fn_AttrSetStreetBoyScatter) fn_AttrSetStreetBoyScatter(attrs, 0.0f);
+                if (fn_AttrSetScatterRate) fn_AttrSetScatterRate(attrs, 0.15f);
+                if (fn_AttrSetScatterRateSighting) fn_AttrSetScatterRateSighting(attrs, 0.15f);
+                if (fn_AttrSetStreetBoyScatter) fn_AttrSetStreetBoyScatter(attrs, 0.15f);
                 g_lastNoSpread = YES;
             } else if (g_lastNoSpread) {
                 if (fn_AttrSetScatterRate) fn_AttrSetScatterRate(attrs, 1.0f);
