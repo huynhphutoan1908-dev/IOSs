@@ -16,42 +16,38 @@ static void hook_performAuthorized(id self, SEL _cmd, id arg1, void (^work)(void
     }
 }
 
-static void hook_startAuthorization2(id self, SEL _cmd, id arg1, id onRevoked) {
-    if (arg1) {
-        void (^cb)(void) = [arg1 copy];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            cb();
-        });
-    }
-}
-
-static void hook_startAuthorization3(id self, SEL _cmd, id arg1, id onRevoked, id onTerminal) {
-    if (arg1) {
-        void (^cb)(void) = [arg1 copy];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            cb();
-        });
-    }
-}
-
-static void hook_setNeedUUIDBlock(id self, SEL _cmd, id block) {
-    // No-op
-}
-
-static void (*orig_presentVC)(id, SEL, UIViewController *, BOOL, void (^)(void)) = NULL;
-static void hook_presentVC(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
-    if (!vc) return;
-    if ([vc isKindOfClass:[UIAlertController class]]) {
-        NSString *msg = ((UIAlertController *)vc).message ?: @"";
-        NSString *ttl = ((UIAlertController *)vc).title ?: @"";
-        if ([msg containsString:@"UUID"] || [msg containsString:@"key"] || [ttl containsString:@"thiết bị"]) {
-            if (completion) completion();
-            return;
+static id (*orig_dataTaskWithRequest)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)) = NULL;
+static id hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+    NSString *urlStr = request.URL.absoluteString ?: @"";
+    // Let appledb / ipsw.me pass through if needed, mock everything else (auth/license/uid)
+    if (![urlStr containsString:@"appledb.dev"] && ![urlStr containsString:@"ipsw.me"]) {
+        if (completionHandler) {
+            NSDictionary *mockJson = @{
+                @"ok": @YES,
+                @"success": @YES,
+                @"authorized": @YES,
+                @"valid": @YES,
+                @"status": @"AUTH_OK",
+                @"code": @"AUTH_OK",
+                @"session_verified": @YES,
+                @"license_granted": @YES,
+                @"expired": @NO,
+                @"msg": @"OK"
+            };
+            NSData *data = [NSJSONSerialization dataWithJSONObject:mockJson options:0 error:nil];
+            NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:request.URL
+                                                                  statusCode:200
+                                                                 HTTPVersion:@"HTTP/1.1"
+                                                                headerFields:@{@"Content-Type": @"application/json"}];
+            void (^cb)(NSData *, NSURLResponse *, NSError *) = [completionHandler copy];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                cb(data, resp, nil);
+            });
         }
+        // Return a dummy task that responds to resume/cancel safely
+        return orig_dataTaskWithRequest(self, _cmd, [NSURLRequest requestWithURL:[NSURL URLWithString:@"about:blank"]], nil);
     }
-    if (orig_presentVC) {
-        orig_presentVC(self, _cmd, vc, animated, completion);
-    }
+    return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
 }
 
 __attribute__((constructor))
@@ -67,32 +63,15 @@ static void init_mindze_bypass(void) {
 
             Method mPerform = class_getClassMethod(apiClient, sel_registerName("performAuthorized:work:denied:"));
             if (mPerform) method_setImplementation(mPerform, (IMP)hook_performAuthorized);
-
-            Method mStart2 = class_getClassMethod(apiClient, sel_registerName("startAuthorization:onRevoked:"));
-            if (mStart2) method_setImplementation(mStart2, (IMP)hook_startAuthorization2);
-
-            Method mStart3 = class_getClassMethod(apiClient, sel_registerName("startAuthorization:onRevoked:onTerminal:"));
-            if (mStart3) method_setImplementation(mStart3, (IMP)hook_startAuthorization3);
         }
 
-        Class vcCls = objc_getClass("UIViewController");
-        if (vcCls) {
-            Method mPresent = class_getInstanceMethod(vcCls, sel_registerName("presentViewController:animated:completion:"));
-            if (mPresent) {
-                orig_presentVC = (void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))method_getImplementation(mPresent);
-                method_setImplementation(mPresent, (IMP)hook_presentVC);
+        Class sessionCls = objc_getClass("NSURLSession");
+        if (sessionCls) {
+            Method mTask = class_getInstanceMethod(sessionCls, sel_registerName("dataTaskWithRequest:completionHandler:"));
+            if (mTask) {
+                orig_dataTaskWithRequest = (id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))method_getImplementation(mTask);
+                method_setImplementation(mTask, (IMP)hook_dataTaskWithRequest);
             }
         }
-
-        unsigned int classCount = 0;
-        Class *classes = objc_copyClassList(&classCount);
-        SEL selNeedUUID = sel_registerName("setNeedUUIDBlock:");
-        for (unsigned int i = 0; i < classCount; i++) {
-            Method mUUID = class_getInstanceMethod(classes[i], selNeedUUID);
-            if (mUUID) {
-                method_setImplementation(mUUID, (IMP)hook_setNeedUUIDBlock);
-            }
-        }
-        if (classes) free(classes);
     }
 }
