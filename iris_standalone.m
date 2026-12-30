@@ -1365,6 +1365,10 @@ typedef struct __attribute__((packed)) {
         t.contentsScale = scale;
         t.alignmentMode = kCAAlignmentCenter;
         t.truncationMode = kCATruncationEnd;
+        t.shadowColor = [UIColor blackColor].CGColor;
+        t.shadowOpacity = 0.9f;
+        t.shadowRadius = 1.5f;
+        t.shadowOffset = CGSizeMake(0.0, 1.0);
         t.hidden = YES;
         [self.layer addSublayer:t];
         [_textPool addObject:t];
@@ -1916,18 +1920,25 @@ static BOOL g_lastInstLoot = NO;
 
             if (espBox) {
                 uint8_t r = isVis ? bcR : bicR, g = isVis ? bcG : bicG, b = isVis ? bcB : bicB, a = isVis ? bcA : bicA;
-                MTL_RECT_STROKE(boxX, boxY, bw, bh, 1.4f, r, g, b, a);
+                MTL_RECT_STROKE(boxX - 0.8f, boxY - 0.8f, bw + 1.6f, bh + 1.6f, 2.2f, 0, 0, 0, 175);
+                MTL_RECT_STROKE(boxX, boxY, bw, bh, 1.2f, r, g, b, a);
             }
             if (espLine) {
-                MTL_LINE((float)(sw * 0.5f), 0.0f, (float)headS.x, (float)headS.y, 1.2f, lcR, lcG, lcB, lcA);
+                float tx = boxX + bw * 0.5f, ty = boxY;
+                MTL_LINE((float)(sw * 0.5f), 0.0f, tx, ty, 2.0f, 0, 0, 0, 140);
+                MTL_LINE((float)(sw * 0.5f), 0.0f, tx, ty, 1.1f, lcR, lcG, lcB, lcA);
             }
             if (espBone && fn_GetHipTF) {
                 void *hipTF = fn_GetHipTF(p);
                 Vec3 hipW = {0};
-                CGPoint hipS = {0};
-                if (hipTF && get_tf_pos(hipTF, &hipW) && w2s(cam, hipW, sw, sh, &hipS)) {
+                CGPoint headBoneS = {0}, neckS = {0}, hipS = {0};
+                Vec3 neckW = {0};
+                if (hipTF && get_tf_pos(hipTF, &hipW) && w2s(cam, headW, sw, sh, &headBoneS) && w2s(cam, hipW, sw, sh, &hipS)) {
+                    neckW = (Vec3){ headW.x * 0.78f + hipW.x * 0.22f, headW.y * 0.78f + hipW.y * 0.22f, headW.z * 0.78f + hipW.z * 0.22f };
+                    if (!w2s(cam, neckW, sw, sh, &neckS)) neckS = headBoneS;
                     uint8_t r = isVis ? scR : sicR, g = isVis ? scG : sicG, b = isVis ? scB : sicB, a = isVis ? scA : sicA;
-                    MTL_LINE((float)headS.x, (float)headS.y, (float)hipS.x, (float)hipS.y, boneThick, r, g, b, a);
+                    MTL_LINE((float)headBoneS.x, (float)headBoneS.y, (float)neckS.x, (float)neckS.y, boneThick, r, g, b, a);
+                    MTL_LINE((float)neckS.x, (float)neckS.y, (float)hipS.x, (float)hipS.y, boneThick, r, g, b, a);
                     void *limbTFs[4] = {
                         fn_GetLHandTF ? fn_GetLHandTF(p) : NULL,
                         fn_GetRHandTF ? fn_GetRHandTF(p) : NULL,
@@ -1938,16 +1949,17 @@ static BOOL g_lastInstLoot = NO;
                         Vec3 lw = {0};
                         CGPoint ls = {0};
                         if (limbTFs[l] && get_tf_pos(limbTFs[l], &lw) && w2s(cam, lw, sw, sh, &ls)) {
-                            MTL_LINE((float)hipS.x, (float)hipS.y, (float)ls.x, (float)ls.y, boneThick, r, g, b, a);
+                            CGPoint originS = (l < 2) ? neckS : hipS;
+                            MTL_LINE((float)originS.x, (float)originS.y, (float)ls.x, (float)ls.y, boneThick, r, g, b, a);
                         }
                     }
                 }
             }
             if (espHealth) {
                 float hpRatio = fmaxf(0.0f, fminf(1.0f, curHP / maxHP));
-                float barX = boxX - 5.5f;
+                float barX = boxX - 6.0f;
                 float barW = 3.0f;
-                MTL_RECT_FILL(barX - 0.5f, boxY - 0.5f, barW + 1.0f, bh + 1.0f, 0, 0, 0, 166);
+                MTL_RECT_FILL(barX - 1.0f, boxY - 1.0f, barW + 2.0f, bh + 2.0f, 0, 0, 0, 195);
                 float fillH = bh * hpRatio;
                 uint8_t hr = (hpRatio > 0.6f) ? 38 : ((hpRatio > 0.3f) ? 250 : 242);
                 uint8_t hg = (hpRatio > 0.6f) ? 235 : ((hpRatio > 0.3f) ? 204 : 56);
