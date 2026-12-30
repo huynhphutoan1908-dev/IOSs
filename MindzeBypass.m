@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#include <string.h>
 
 static BOOL hook_isAuthorized(id self, SEL _cmd) {
     return YES;
@@ -71,6 +72,8 @@ static void init_mindze_bypass(void) {
         Class *classes = objc_copyClassList(&classCount);
         SEL selIsAuth = sel_registerName("isAuthorized");
         for (unsigned int i = 0; i < classCount; i++) {
+            const char *img = class_getImageName(classes[i]);
+            if (!img || !strstr(img, "Mindze")) continue;
             Method mInstAuth = class_getInstanceMethod(classes[i], selIsAuth);
             if (mInstAuth) {
                 method_setImplementation(mInstAuth, (IMP)hook_isAuthorized);
