@@ -477,8 +477,6 @@ static_assert(sizeof(FluoriteVec2) == 8, "Vec2 layout");
 static_assert(sizeof(FluoriteVec3) == 12, "Vec3 layout");
 static_assert(sizeof(FluoriteVec4) == 16, "Vec4 layout");
 static_assert(sizeof(FluoriteEspPreset) == 0x3c, "FluoriteEspPreset size");
-#else
-#error "FluoriteEspAim.h requires C++/Objective-C++ (static layout checks)"
 #endif
 
 #ifdef __cplusplus
