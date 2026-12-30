@@ -371,8 +371,8 @@ static BOOL resolve_il2cpp(void) {
 
     void *clsEvt = find_class_in_domain("COW", "EventLogger");
     if (clsEvt && p_il2cpp_class_get_method_from_name) {
-        const char *repNames[2] = { "LogReportCheat", "LogReportCheatInHistory" };
-        for (int i = 0; i < 2; i++) {
+        const char *repNames[3] = { "LogReportCheat", "LogReportCheatInHistory", "SendBundleSizeInfo" };
+        for (int i = 0; i < 3; i++) {
             for (int argc = 0; argc <= 12; argc++) {
                 void *mRep = p_il2cpp_class_get_method_from_name(clsEvt, repNames[i], argc);
                 if (mRep && *(void **)mRep && *(void **)mRep != (void *)hook_noop_void) {
@@ -1000,6 +1000,11 @@ static int hook_stat(const char *path, struct stat *buf) {
     return orig_stat ? orig_stat(rp, buf) : -1;
 }
 
+static int (*orig_fstat)(int fd, struct stat *buf) = NULL;
+static int hook_fstat(int fd, struct stat *buf) {
+    return orig_fstat ? orig_fstat(fd, buf) : -1;
+}
+
 static int (*orig_lstat)(const char *path, struct stat *buf) = NULL;
 static int hook_lstat(const char *path, struct stat *buf) {
     if (is_hidden_path_or_dylib(path)) {
@@ -1190,6 +1195,7 @@ static void iris_antiban_init(void) {
         { "sysctlbyname",                         (void *)hook_sysctlbyname,                         (void **)&orig_sysctlbyname },
         { "access",                               (void *)hook_access,                               (void **)&orig_access },
         { "stat",                                 (void *)hook_stat,                                 (void **)&orig_stat },
+        { "fstat",                                (void *)hook_fstat,                                (void **)&orig_fstat },
         { "lstat",                                (void *)hook_lstat,                                (void **)&orig_lstat },
         { "open",                                 (void *)hook_open,                                 (void **)&orig_open },
         { "openat",                               (void *)hook_openat,                               (void **)&orig_openat },
