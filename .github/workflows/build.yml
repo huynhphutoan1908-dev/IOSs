@@ -44,13 +44,15 @@ jobs:
             -framework Foundation \
             -framework UIKit \
             -framework CoreGraphics \
+            -framework CoreText \
             -framework QuartzCore \
             -framework Metal \
             -framework MetalKit \
+            -lc++ \
             -lz \
             -Wl,-install_name,@rpath/iriskeygate.dylib \
             -o iriskeygate.dylib \
-            iriskeygate.m iris_standalone.m
+            iriskeygate.m iris_standalone.m FluoriteEspAim.mm
           codesign -f -s - iriskeygate.dylib
 
       - name: Upload dylib artifact

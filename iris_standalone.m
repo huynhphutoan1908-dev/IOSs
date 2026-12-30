@@ -1,4 +1,5 @@
 #import "iris_standalone.h"
+#import "FluoriteEspAim.h"
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
@@ -1205,44 +1206,28 @@ static void iris_antiban_init(void) {
 
 #pragma mark - Standalone ESP Overlay & Frame Loop
 
-#define IRIS_MTL_MAX_VERTS 32768
-
-typedef struct __attribute__((packed)) {
-    float x;
-    float y;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-    uint8_t a;
-} IrisMtlVert;
-
-static IrisMtlVert g_snapVerts[2][IRIS_MTL_MAX_VERTS];
-static uint32_t g_snapCounts[2] = {0, 0};
+static FluoriteDrawList *g_snapDL[2] = {NULL, NULL};
 static volatile int g_activeSnap = 0;
-
-static IrisMtlVert *g_writeBuf = NULL;
-static uint32_t g_writeCount = 0;
-static float g_writeW = 1.0f;
-static float g_writeH = 1.0f;
 static int g_writeBackIdx = 1;
+static float g_fluViewW = 1.0f;
+static float g_fluViewH = 1.0f;
 
-static void mtl_begin_snapshot(float w, float h) {
-    g_writeW = (w > 1.0f) ? w : 1.0f;
-    g_writeH = (h > 1.0f) ? h : 1.0f;
+static FluoriteDrawList *mtl_begin_snapshot(float w, float h) {
+    g_fluViewW = (w > 1.0f) ? w : 1.0f;
+    g_fluViewH = (h > 1.0f) ? h : 1.0f;
     g_writeBackIdx = 1 - __atomic_load_n(&g_activeSnap, __ATOMIC_RELAXED);
-    g_writeBuf = g_snapVerts[g_writeBackIdx];
-    g_writeCount = 0;
+    if (!g_snapDL[g_writeBackIdx]) g_snapDL[g_writeBackIdx] = fluorite_drawlist_create();
+    if (g_snapDL[g_writeBackIdx]) fluorite_drawlist_reset(g_snapDL[g_writeBackIdx]);
+    return g_snapDL[g_writeBackIdx];
 }
 
 static void mtl_publish_snapshot(void) {
-    g_snapCounts[g_writeBackIdx] = g_writeCount;
     __atomic_store_n(&g_activeSnap, g_writeBackIdx, __ATOMIC_RELEASE);
-    g_writeBuf = NULL;
 }
 
 static void mtl_clear_snapshot(void) {
     int back = 1 - __atomic_load_n(&g_activeSnap, __ATOMIC_RELAXED);
-    g_snapCounts[back] = 0;
+    if (g_snapDL[back]) fluorite_drawlist_reset(g_snapDL[back]);
     __atomic_store_n(&g_activeSnap, back, __ATOMIC_RELEASE);
 }
 
@@ -1251,12 +1236,8 @@ static BOOL g_saVerified = NO;
 static BOOL g_saHasFlu = NO;
 static BOOL g_saStreamproof = YES;
 
-static id<MTLDevice> g_mtlDev = nil;
-static id<MTLLibrary> g_mtlLib = nil;
-static id<MTLRenderPipelineState> g_mtlPipeline = nil;
-static MTLPixelFormat g_mtlPixelFormat = MTLPixelFormatInvalid;
-static id<MTLBuffer> g_mtlRing[3] = {nil, nil, nil};
-static uint32_t g_mtlRingIdx = 0;
+static FluoriteEspRenderer *g_fluRenderer = nil;
+static MTLPixelFormat g_fluPixFmt = MTLPixelFormatInvalid;
 static __thread BOOL t_inPresent = NO;
 
 static void (*orig_presentDrawable)(id self, SEL _cmd, id<MTLDrawable> drawable) = NULL;
@@ -1272,82 +1253,26 @@ static void iris_encode_esp_on_drawable(id<MTLCommandBuffer> cb, id<MTLDrawable>
     if (tex.width < 300 || tex.height < 300) return;
 
     int idx = __atomic_load_n(&g_activeSnap, __ATOMIC_ACQUIRE);
-    uint32_t cnt = g_snapCounts[idx];
-    if (cnt == 0 || cnt > IRIS_MTL_MAX_VERTS) return;
+    FluoriteDrawList *dl = g_snapDL[idx];
+    if (!dl || fluorite_drawlist_command_count(dl) == 0) return;
 
     id<MTLDevice> dev = cb.device;
     if (!dev) return;
 
     @synchronized([NSProcessInfo processInfo]) {
-        if (g_mtlDev != dev) {
-            g_mtlDev = dev;
-            g_mtlLib = nil;
-            g_mtlPipeline = nil;
-            g_mtlPixelFormat = MTLPixelFormatInvalid;
-            for (int i = 0; i < 3; i++) g_mtlRing[i] = nil;
+        if (!g_fluRenderer || g_fluRenderer.device != dev || g_fluPixFmt != tex.pixelFormat) {
+            g_fluRenderer = [[FluoriteEspRenderer alloc] initWithDevice:dev pixelFormat:tex.pixelFormat];
+            g_fluPixFmt = tex.pixelFormat;
         }
-        if (!g_mtlLib) {
-            NSString *src =
-                @"#include <metal_stdlib>\n"
-                 "using namespace metal;\n"
-                 "struct VIn { float2 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n"
-                 "struct VOut { float4 pos [[position]]; float4 col; };\n"
-                 "vertex VOut vs_esp(VIn in [[stage_in]]) {\n"
-                 "  VOut o; o.pos = float4(in.pos, 0.0, 1.0); o.col = in.col; return o;\n"
-                 "}\n"
-                 "fragment float4 fs_esp(VOut in [[stage_in]]) { return in.col; }\n";
-            NSError *err = nil;
-            g_mtlLib = [dev newLibraryWithSource:src options:nil error:&err];
-        }
-        if (g_mtlLib && (!g_mtlPipeline || g_mtlPixelFormat != tex.pixelFormat)) {
-            MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-            vd.attributes[0].format = MTLVertexFormatFloat2;
-            vd.attributes[0].offset = 0;
-            vd.attributes[0].bufferIndex = 0;
-            vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
-            vd.attributes[1].offset = 8;
-            vd.attributes[1].bufferIndex = 0;
-            vd.layouts[0].stride = sizeof(IrisMtlVert);
-            vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
-
-            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-            pd.vertexFunction = [g_mtlLib newFunctionWithName:@"vs_esp"];
-            pd.fragmentFunction = [g_mtlLib newFunctionWithName:@"fs_esp"];
-            pd.vertexDescriptor = vd;
-            pd.colorAttachments[0].pixelFormat = tex.pixelFormat;
-            pd.colorAttachments[0].blendingEnabled = YES;
-            pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-            pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-            pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            NSError *err = nil;
-            g_mtlPipeline = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
-            g_mtlPixelFormat = tex.pixelFormat;
-        }
-        if (!g_mtlPipeline) return;
-        for (int i = 0; i < 3; i++) {
-            if (!g_mtlRing[i]) {
-                g_mtlRing[i] = [dev newBufferWithLength:IRIS_MTL_MAX_VERTS * sizeof(IrisMtlVert)
-                                                options:MTLResourceStorageModeShared];
-            }
-        }
-        uint32_t rIdx = (g_mtlRingIdx++) % 3;
-        id<MTLBuffer> vbuf = g_mtlRing[rIdx];
-        if (!vbuf) return;
-        memcpy(vbuf.contents, g_snapVerts[idx], (size_t)cnt * sizeof(IrisMtlVert));
-
-        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = tex;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-        if (enc) {
-            [enc setRenderPipelineState:g_mtlPipeline];
-            [enc setVertexBuffer:vbuf offset:0 atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:cnt];
-            [enc endEncoding];
-        }
+        if (!g_fluRenderer) return;
+        CGFloat vw = (g_fluViewW > 1.0f) ? (CGFloat)g_fluViewW : (CGFloat)tex.width;
+        CGFloat vh = (g_fluViewH > 1.0f) ? (CGFloat)g_fluViewH : (CGFloat)tex.height;
+        CGFloat scale = (CGFloat)tex.width / fmax(1.0, vw);
+        [g_fluRenderer encodeDrawList:dl
+                         viewportSize:CGSizeMake(vw, vh)
+                         backingScale:scale
+                    intoCommandBuffer:cb
+                              texture:tex];
     }
 }
 
@@ -1403,34 +1328,6 @@ static void iris_metal_hook_init(void) {
     Method m3 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
     if (m3) orig_presentDrawableAfterMin = (void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))method_setImplementation(m3, (IMP)hook_presentDrawableAfterMin);
 }
-
-// Compact 5x7 column-major bitmap font for ASCII 32..126 (5 bytes/char, bit0=top row..bit6=bottom row)
-static const uint8_t kIrisFont5x7[95][5] = {
-    {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
-    {0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
-    {0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},{0x14,0x08,0x3E,0x08,0x14},{0x08,0x08,0x3E,0x08,0x08},
-    {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
-    {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
-    {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
-    {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},{0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
-    {0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},
-    {0x32,0x49,0x79,0x41,0x3E},{0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
-    {0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x49,0x49,0x7A},
-    {0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
-    {0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
-    {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
-    {0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},
-    {0x63,0x14,0x08,0x14,0x63},{0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7F,0x41,0x41,0x00},
-    {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
-    {0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},{0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},
-    {0x38,0x44,0x44,0x48,0x7F},{0x38,0x54,0x54,0x54,0x18},{0x08,0x7E,0x09,0x01,0x02},{0x0C,0x52,0x52,0x52,0x3E},
-    {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x44,0x3D,0x00},{0x7F,0x10,0x28,0x44,0x00},
-    {0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
-    {0x7C,0x14,0x14,0x14,0x08},{0x08,0x14,0x14,0x18,0x7C},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
-    {0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
-    {0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},
-    {0x00,0x00,0x7F,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x10,0x08,0x08,0x10,0x08}
-};
 
 void iris_standalone_set_streamproof(BOOL enabled) {
     g_saStreamproof = enabled;
@@ -1861,107 +1758,37 @@ static BOOL g_lastInstLoot = NO;
     }
 
     BOOL needMetal = espOn || (aimOn && g_cfgShadow[slot + 0x08]);
-    if (needMetal) mtl_begin_snapshot((float)sw, (float)sh);
+    FluoriteDrawList *dl = needMetal ? mtl_begin_snapshot((float)sw, (float)sh) : NULL;
 
-    #define MTL_RGBA(arr, dr, dg, db, da, rO, gO, bO, aO) do { \
+    static inline uint32_t flu_col(const void *arr, float dr, float dg, float db, float da) {
+        const float *c = (const float *)arr;
+        float r = fmaxf(0.0f, fminf(1.0f, isfinite(c[0]) ? c[0] : dr));
+        float g = fmaxf(0.0f, fminf(1.0f, isfinite(c[1]) ? c[1] : dg));
+        float b = fmaxf(0.0f, fminf(1.0f, isfinite(c[2]) ? c[2] : db));
+        float a = fmaxf(0.0f, fminf(1.0f, isfinite(c[3]) ? c[3] : da));
+        return fluorite_esp_color_pack(r, g, b, a);
+    }
+    (void)flu_col;
+
+    #define FLU_COL(arr, dr, dg, db, da) ({ \
         const float *_c = (const float *)(arr); \
-        rO = (uint8_t)(fmaxf(0.0f, fminf(1.0f, isfinite(_c[0]) ? _c[0] : (dr))) * 255.0f); \
-        gO = (uint8_t)(fmaxf(0.0f, fminf(1.0f, isfinite(_c[1]) ? _c[1] : (dg))) * 255.0f); \
-        bO = (uint8_t)(fmaxf(0.0f, fminf(1.0f, isfinite(_c[2]) ? _c[2] : (db))) * 255.0f); \
-        aO = (uint8_t)(fmaxf(0.0f, fminf(1.0f, isfinite(_c[3]) ? _c[3] : (da))) * 255.0f); \
-    } while (0)
+        fluorite_esp_color_pack( \
+            fmaxf(0.0f, fminf(1.0f, isfinite(_c[0]) ? _c[0] : (dr))), \
+            fmaxf(0.0f, fminf(1.0f, isfinite(_c[1]) ? _c[1] : (dg))), \
+            fmaxf(0.0f, fminf(1.0f, isfinite(_c[2]) ? _c[2] : (db))), \
+            fmaxf(0.0f, fminf(1.0f, isfinite(_c[3]) ? _c[3] : (da)))); \
+    })
 
-    #define MTL_TRI(x1,y1, x2,y2, x3,y3, rr,gg,bb,aa) do { \
-        if (g_writeBuf && g_writeCount + 3 <= IRIS_MTL_MAX_VERTS) { \
-            float invW = 2.0f / g_writeW, invH = 2.0f / g_writeH; \
-            IrisMtlVert *vp = g_writeBuf + g_writeCount; \
-            vp[0] = (IrisMtlVert){ (x1)*invW - 1.0f, 1.0f - (y1)*invH, rr, gg, bb, aa }; \
-            vp[1] = (IrisMtlVert){ (x2)*invW - 1.0f, 1.0f - (y2)*invH, rr, gg, bb, aa }; \
-            vp[2] = (IrisMtlVert){ (x3)*invW - 1.0f, 1.0f - (y3)*invH, rr, gg, bb, aa }; \
-            g_writeCount += 3; \
-        } \
-    } while (0)
-
-    #define MTL_RECT_FILL(rx,ry, rw,rh, rr,gg,bb,aa) do { \
-        float _x0 = (rx), _y0 = (ry), _x1 = _x0 + (rw), _y1 = _y0 + (rh); \
-        MTL_TRI(_x0,_y0, _x1,_y0, _x1,_y1, rr,gg,bb,aa); \
-        MTL_TRI(_x0,_y0, _x1,_y1, _x0,_y1, rr,gg,bb,aa); \
-    } while (0)
-
-    #define MTL_LINE(ax,ay, bx,by, th, rr,gg,bb,aa) do { \
-        float _dx = (bx) - (ax), _dy = (by) - (ay); \
-        float _len = sqrtf(_dx*_dx + _dy*_dy); \
-        if (_len > 0.25f) { \
-            float _hw = ((th) * 0.5f) / _len; \
-            float _nx = -_dy * _hw, _ny = _dx * _hw; \
-            MTL_TRI((ax)+_nx,(ay)+_ny, (bx)+_nx,(by)+_ny, (bx)-_nx,(by)-_ny, rr,gg,bb,aa); \
-            MTL_TRI((ax)+_nx,(ay)+_ny, (bx)-_nx,(by)-_ny, (ax)-_nx,(ay)-_ny, rr,gg,bb,aa); \
-        } \
-    } while (0)
-
-    #define MTL_RECT_STROKE(rx,ry, rw,rh, th, rr,gg,bb,aa) do { \
-        float _x0 = (rx), _y0 = (ry), _x1 = _x0 + (rw), _y1 = _y0 + (rh); \
-        MTL_RECT_FILL(_x0, _y0, (rw), (th), rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x0, _y1 - (th), (rw), (th), rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x0, _y0, (th), (rh), rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x1 - (th), _y0, (th), (rh), rr,gg,bb,aa); \
-    } while (0)
-
-    #define MTL_CORNER_BOX(rx,ry, rw,rh, th, rr,gg,bb,aa) do { \
-        float _x0 = (rx), _y0 = (ry), _x1 = _x0 + (rw), _y1 = _y0 + (rh); \
-        float _cw = (rw) * 0.25f, _ch = (rh) * 0.25f; \
-        MTL_RECT_FILL(_x0, _y0, _cw, (th), rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x0, _y0, (th), _ch, rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x1 - _cw, _y0, _cw, (th), rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x1 - (th), _y0, (th), _ch, rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x0, _y1 - (th), _cw, (th), rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x0, _y1 - _ch, (th), _ch, rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x1 - _cw, _y1 - (th), _cw, (th), rr,gg,bb,aa); \
-        MTL_RECT_FILL(_x1 - (th), _y1 - _ch, (th), _ch, rr,gg,bb,aa); \
-    } while (0)
-
-    uint8_t lcR, lcG, lcB, lcA, bcR, bcG, bcB, bcA, bicR, bicG, bicB, bicA;
-    uint8_t scR, scG, scB, scA, sicR, sicG, sicB, sicA, tcR, tcG, tcB, tcA;
-    MTL_RGBA(g_cfgShadow + 0x5f19b4, 1,1,1,0.8f, lcR, lcG, lcB, lcA);
-    MTL_RGBA(g_cfgShadow + 0x5f19d4, 0.2f,1,0.4f,1, bcR, bcG, bcB, bcA);
-    MTL_RGBA(g_cfgShadow + 0x5f19e4, 1,0.25f,0.25f,1, bicR, bicG, bicB, bicA);
-    MTL_RGBA(g_cfgShadow + 0x5f19f4, 0.2f,1,0.4f,1, scR, scG, scB, scA);
-    MTL_RGBA(g_cfgShadow + 0x5f1a04, 1,0.25f,0.25f,1, sicR, sicG, sicB, sicA);
-    MTL_RGBA(g_cfgShadow + 0x5f1a28, 1,1,1,1, tcR, tcG, tcB, tcA);
+    uint32_t lc  = FLU_COL(g_cfgShadow + 0x5f19b4, 1,1,1,0.8f);
+    uint32_t bc  = FLU_COL(g_cfgShadow + 0x5f19d4, 0.2f,1,0.4f,1);
+    uint32_t bic = FLU_COL(g_cfgShadow + 0x5f19e4, 1,0.25f,0.25f,1);
+    uint32_t sc  = FLU_COL(g_cfgShadow + 0x5f19f4, 0.2f,1,0.4f,1);
+    uint32_t sic = FLU_COL(g_cfgShadow + 0x5f1a04, 1,0.25f,0.25f,1);
+    uint32_t tcCol = FLU_COL(g_cfgShadow + 0x5f1a28, 1,1,1,1);
+    uint32_t colBlack180 = fluorite_esp_color_pack(0.0f, 0.0f, 0.0f, 0.72f);
+    uint32_t colPill     = fluorite_esp_color_pack(0.04f, 0.05f, 0.07f, 0.62f);
     float boneThick = *(float *)(g_cfgShadow + 0x5f19b0);
     if (!isfinite(boneThick) || boneThick < 0.8f) boneThick = 1.5f;
-
-    #define MTL_TEXT(cstr, centerX, topY, sc, rr, gg, bb, aa, withPill) do { \
-        const char *_s = (cstr); \
-        if (_s && *_s && g_writeBuf) { \
-            int _len = 0; while (_s[_len] && _len < 28) _len++; \
-            float _cw = 6.0f * (sc); \
-            float _tw = _len * _cw - (sc); \
-            float _th = 7.0f * (sc); \
-            float _x0 = (centerX) - _tw * 0.5f; \
-            float _y0 = (topY); \
-            if (withPill) { \
-                MTL_RECT_FILL(_x0 - 3.5f, _y0 - 2.0f, _tw + 7.0f, _th + 4.0f, 10, 12, 16, 155); \
-            } \
-            for (int _ci = 0; _ci < _len; _ci++) { \
-                unsigned char _ch = (unsigned char)_s[_ci]; \
-                if (_ch < 32 || _ch > 126) _ch = '?'; \
-                const uint8_t *_cols = kIrisFont5x7[_ch - 32]; \
-                for (int _cx = 0; _cx < 5; _cx++) { \
-                    uint8_t _bits = _cols[_cx]; \
-                    if (!_bits) continue; \
-                    for (int _cy = 0; _cy < 7; _cy++) { \
-                        if (_bits & (1u << _cy)) { \
-                            float _px = _x0 + _ci * _cw + _cx * (sc); \
-                            float _py = _y0 + _cy * (sc); \
-                            MTL_RECT_FILL(_px + 0.8f, _py + 0.8f, (sc), (sc), 0, 0, 0, 190); \
-                            MTL_RECT_FILL(_px, _py, (sc), (sc), rr, gg, bb, aa); \
-                        } \
-                    } \
-                } \
-            } \
-        } \
-    } while (0)
 
     int nearby = 0;
 
@@ -2043,7 +1870,7 @@ static BOOL g_lastInstLoot = NO;
             }
         }
 
-        if (espOn && boxOnScreen) {
+        if (espOn && dl && boxOnScreen) {
             float bh = fabsf((float)(rootS.y - headS.y));
             if (bh < 8.0f) bh = 8.0f;
             float bw = bh * 0.5f;
@@ -2051,16 +1878,17 @@ static BOOL g_lastInstLoot = NO;
             float boxY = (float)headS.y;
 
             if (espBox) {
-                uint8_t r = isVis ? bcR : bicR, g = isVis ? bcG : bicG, b = isVis ? bcB : bicB, a = isVis ? bcA : bicA;
-                MTL_RECT_FILL(boxX, boxY, bw, bh, r, g, b, 18);
-                MTL_RECT_STROKE(boxX, boxY, bw, bh, 0.8f, r, g, b, 80);
-                MTL_CORNER_BOX(boxX - 0.8f, boxY - 0.8f, bw + 1.6f, bh + 1.6f, 2.5f, 0, 0, 0, 185);
-                MTL_CORNER_BOX(boxX, boxY, bw, bh, 1.6f, r, g, b, a);
+                uint32_t col = isVis ? bc : bic;
+                uint32_t fillCol = (col & 0x00FFFFFFu) | 0x12000000u;
+                fluorite_drawlist_rect_fill(dl, (FluoriteVec2){boxX, boxY}, (FluoriteVec2){boxX + bw, boxY + bh}, fillCol, 2.0f, 0);
+                fluorite_drawlist_rect_stroke(dl, (FluoriteVec2){boxX, boxY}, (FluoriteVec2){boxX + bw, boxY + bh}, colBlack180, 2.0f, 2.4f, 0);
+                fluorite_drawlist_rect_stroke(dl, (FluoriteVec2){boxX, boxY}, (FluoriteVec2){boxX + bw, boxY + bh}, col, 2.0f, 1.3f, 0);
             }
             if (espLine) {
-                float tx = boxX + bw * 0.5f, ty = boxY;
-                MTL_LINE((float)(sw * 0.5f), 0.0f, tx, ty, 2.0f, 0, 0, 0, 140);
-                MTL_LINE((float)(sw * 0.5f), 0.0f, tx, ty, 1.1f, lcR, lcG, lcB, lcA);
+                FluoriteVec2 topMid = {(float)(sw * 0.5f), 0.0f};
+                FluoriteVec2 headPt = {boxX + bw * 0.5f, boxY};
+                fluorite_drawlist_line(dl, topMid, headPt, colBlack180, 2.0f);
+                fluorite_drawlist_line(dl, topMid, headPt, lc, 1.1f);
             }
             if (espBone && fn_GetHipTF) {
                 void *hipTF = fn_GetHipTF(p);
@@ -2070,12 +1898,15 @@ static BOOL g_lastInstLoot = NO;
                 if (hipTF && get_tf_pos(hipTF, &hipW) && w2s(cam, headW, sw, sh, &headBoneS) && w2s(cam, hipW, sw, sh, &hipS)) {
                     neckW = (Vec3){ headW.x * 0.78f + hipW.x * 0.22f, headW.y * 0.78f + hipW.y * 0.22f, headW.z * 0.78f + hipW.z * 0.22f };
                     if (!w2s(cam, neckW, sw, sh, &neckS)) neckS = headBoneS;
-                    uint8_t r = isVis ? scR : sicR, g = isVis ? scG : sicG, b = isVis ? scB : sicB, a = isVis ? scA : sicA;
+                    uint32_t col = isVis ? sc : sic;
                     float bgTh = boneThick + 1.2f;
-                    MTL_LINE((float)headBoneS.x, (float)headBoneS.y, (float)neckS.x, (float)neckS.y, bgTh, 0, 0, 0, 150);
-                    MTL_LINE((float)neckS.x, (float)neckS.y, (float)hipS.x, (float)hipS.y, bgTh, 0, 0, 0, 150);
-                    MTL_LINE((float)headBoneS.x, (float)headBoneS.y, (float)neckS.x, (float)neckS.y, boneThick, r, g, b, a);
-                    MTL_LINE((float)neckS.x, (float)neckS.y, (float)hipS.x, (float)hipS.y, boneThick, r, g, b, a);
+                    FluoriteVec2 hPt = {(float)headBoneS.x, (float)headBoneS.y};
+                    FluoriteVec2 nPt = {(float)neckS.x, (float)neckS.y};
+                    FluoriteVec2 pPt = {(float)hipS.x, (float)hipS.y};
+                    fluorite_drawlist_line(dl, hPt, nPt, colBlack180, bgTh);
+                    fluorite_drawlist_line(dl, nPt, pPt, colBlack180, bgTh);
+                    fluorite_drawlist_line(dl, hPt, nPt, col, boneThick);
+                    fluorite_drawlist_line(dl, nPt, pPt, col, boneThick);
                     void *limbTFs[4] = {
                         fn_GetLHandTF ? fn_GetLHandTF(p) : NULL,
                         fn_GetRHandTF ? fn_GetRHandTF(p) : NULL,
@@ -2086,9 +1917,10 @@ static BOOL g_lastInstLoot = NO;
                         Vec3 lw = {0};
                         CGPoint ls = {0};
                         if (limbTFs[l] && get_tf_pos(limbTFs[l], &lw) && w2s(cam, lw, sw, sh, &ls)) {
-                            CGPoint originS = (l < 2) ? neckS : hipS;
-                            MTL_LINE((float)originS.x, (float)originS.y, (float)ls.x, (float)ls.y, bgTh, 0, 0, 0, 150);
-                            MTL_LINE((float)originS.x, (float)originS.y, (float)ls.x, (float)ls.y, boneThick, r, g, b, a);
+                            FluoriteVec2 origPt = (l < 2) ? nPt : pPt;
+                            FluoriteVec2 lPt = {(float)ls.x, (float)ls.y};
+                            fluorite_drawlist_line(dl, origPt, lPt, colBlack180, bgTh);
+                            fluorite_drawlist_line(dl, origPt, lPt, col, boneThick);
                         }
                     }
                 }
@@ -2097,13 +1929,14 @@ static BOOL g_lastInstLoot = NO;
                 float hpRatio = fmaxf(0.0f, fminf(1.0f, curHP / maxHP));
                 float barX = boxX - 6.0f;
                 float barW = 3.0f;
-                MTL_RECT_FILL(barX - 1.0f, boxY - 1.0f, barW + 2.0f, bh + 2.0f, 0, 0, 0, 200);
-                MTL_RECT_FILL(barX, boxY, barW, bh, 20, 20, 24, 180);
+                fluorite_drawlist_rect_fill(dl, (FluoriteVec2){barX - 1.0f, boxY - 1.0f}, (FluoriteVec2){barX + barW + 1.0f, boxY + bh + 1.0f}, colBlack180, 1.0f, 0);
                 float fillH = bh * hpRatio;
-                uint8_t hr = (hpRatio > 0.6f) ? 38 : ((hpRatio > 0.3f) ? 250 : 242);
-                uint8_t hg = (hpRatio > 0.6f) ? 235 : ((hpRatio > 0.3f) ? 204 : 56);
-                uint8_t hb = (hpRatio > 0.6f) ? 71 : ((hpRatio > 0.3f) ? 31 : 56);
-                MTL_RECT_FILL(barX, boxY + (bh - fillH), barW, fillH, hr, hg, hb, 255);
+                uint32_t hCol = (hpRatio > 0.6f)
+                    ? fluorite_esp_color_pack(0.15f, 0.92f, 0.28f, 1.0f)
+                    : ((hpRatio > 0.3f)
+                        ? fluorite_esp_color_pack(0.98f, 0.80f, 0.12f, 1.0f)
+                        : fluorite_esp_color_pack(0.95f, 0.22f, 0.22f, 1.0f));
+                fluorite_drawlist_rect_fill(dl, (FluoriteVec2){barX, boxY + (bh - fillH)}, (FluoriteVec2){barX + barW, boxY + bh}, hCol, 1.0f, 0);
             }
             if (espNick || espDist) {
                 NSString *nick = @"";
@@ -2120,16 +1953,22 @@ static BOOL g_lastInstLoot = NO;
                         }
                     }
                 }
-                char lblBuf[64];
+                char lblBuf[96];
                 if (espNick && espDist) {
-                    if (nick.length > 0) snprintf(lblBuf, sizeof(lblBuf), "%s %.0fm", nick.UTF8String, dist);
+                    if (nick.length > 0) snprintf(lblBuf, sizeof(lblBuf), "%s  %.0fm", nick.UTF8String, dist);
                     else snprintf(lblBuf, sizeof(lblBuf), "%.0fm", dist);
                 } else if (espNick) {
                     snprintf(lblBuf, sizeof(lblBuf), "%s", (nick.length > 0) ? nick.UTF8String : "Enemy");
                 } else {
                     snprintf(lblBuf, sizeof(lblBuf), "%.0fm", dist);
                 }
-                MTL_TEXT(lblBuf, (float)(boxX + bw * 0.5f), boxY - (7.0f * glyphScale) - 5.0f, glyphScale, tcR, tcG, tcB, tcA, YES);
+                float tw = 0.0f, th = 0.0f;
+                fluorite_drawlist_measure_text(lblBuf, textSize, &tw, &th);
+                float cx = boxX + bw * 0.5f;
+                float tx = cx - tw * 0.5f;
+                float ty = boxY - th - 5.0f;
+                fluorite_drawlist_rect_fill(dl, (FluoriteVec2){tx - 4.0f, ty - 2.0f}, (FluoriteVec2){tx + tw + 4.0f, ty + th + 2.0f}, colPill, 3.0f, 0);
+                fluorite_drawlist_text_top_left(dl, lblBuf, tx, ty, textSize, tcCol);
             }
         }
 
@@ -2159,38 +1998,25 @@ static BOOL g_lastInstLoot = NO;
         }
     }
 
-    if (espOn && g_cfgShadow[0x5f19af] && nearby > 0) {
-        uint8_t cR, cG, cB, cA;
-        MTL_RGBA(g_cfgShadow + 0x5f1a14, 1,1,1,1, cR, cG, cB, cA);
-        float csz = fmaxf(10.0f, *(float *)(g_cfgShadow + 0x5f1a24));
+    if (espOn && dl && g_cfgShadow[0x5f19af] && nearby > 0) {
+        uint32_t cCol = FLU_COL(g_cfgShadow + 0x5f1a14, 1,1,1,1);
+        float csz = fmaxf(12.0f, *(float *)(g_cfgShadow + 0x5f1a24));
         char cntBuf[16];
         snprintf(cntBuf, sizeof(cntBuf), "%d", nearby);
-        MTL_TEXT(cntBuf, (float)(sw * 0.5f), 44.0f, fmaxf(1.8f, csz / 7.5f), cR, cG, cB, cA, YES);
+        float tw = 0.0f, th = 0.0f;
+        fluorite_drawlist_measure_text(cntBuf, csz, &tw, &th);
+        float tx = (float)(sw * 0.5f) - tw * 0.5f;
+        float ty = 42.0f;
+        fluorite_drawlist_rect_fill(dl, (FluoriteVec2){tx - 8.0f, ty - 2.0f}, (FluoriteVec2){tx + tw + 8.0f, ty + th + 2.0f}, colPill, 6.0f, 0);
+        fluorite_drawlist_text_top_left(dl, cntBuf, tx, ty, csz, cCol);
     }
 
-    if (aimOn && g_cfgShadow[slot + 0x08] && aimFov > 2.0f) {
-        uint8_t fR, fG, fB, fA;
-        MTL_RGBA(g_cfgShadow + slot + 0x0c, 1,1,1,0.5f, fR, fG, fB, fA);
-        float cX = (float)(sw * 0.5f), cY = (float)(sh * 0.5f);
-        const int segs = 48;
-        float step = (float)(2.0 * M_PI / segs);
-        float px = cX + aimFov, py = cY;
-        for (int s = 1; s <= segs; s++) {
-            float ang = s * step;
-            float nx = cX + cosf(ang) * aimFov;
-            float ny = cY + sinf(ang) * aimFov;
-            MTL_LINE(px, py, nx, ny, 1.2f, fR, fG, fB, fA);
-            px = nx; py = ny;
-        }
+    if (aimOn && dl && g_cfgShadow[slot + 0x08] && aimFov > 2.0f) {
+        uint32_t fCol = FLU_COL(g_cfgShadow + slot + 0x0c, 1,1,1,0.5f);
+        fluorite_drawlist_circle(dl, (FluoriteVec2){(float)(sw * 0.5f), (float)(sh * 0.5f)}, fCol, 64, aimFov, 1.2f);
     }
 
-    #undef MTL_TEXT
-    #undef MTL_CORNER_BOX
-    #undef MTL_RGBA
-    #undef MTL_TRI
-    #undef MTL_RECT_FILL
-    #undef MTL_LINE
-    #undef MTL_RECT_STROKE
+    #undef FLU_COL
 
     if (needMetal) {
         mtl_publish_snapshot();
@@ -2204,24 +2030,37 @@ static BOOL g_lastInstLoot = NO;
         fabsf(bestBonePos.x) < 10000.0f && fabsf(bestBonePos.y) < 10000.0f && fabsf(bestBonePos.z) < 10000.0f &&
         (fabsf(bestBonePos.x) > 0.01f || fabsf(bestBonePos.y) > 0.01f || fabsf(bestBonePos.z) > 0.01f)) {
         double nowT = CFAbsoluteTimeGetCurrent();
-        Vec3 aimTargetPos = bestBonePos;
-        if (s_trackTarget == bestTarget) {
-            double vdt = nowT - s_trackLastTime;
-            if (vdt > 0.002 && vdt < 0.25) {
-                float vx = (bestBonePos.x - s_trackLastPos.x) / (float)vdt;
-                float vy = (bestBonePos.y - s_trackLastPos.y) / (float)vdt;
-                float vz = (bestBonePos.z - s_trackLastPos.z) / (float)vdt;
-                float vmag = sqrtf(vx*vx + vy*vy + vz*vz);
-                if (isfinite(vmag) && vmag > 0.1f && vmag < 25.0f) {
-                    aimTargetPos.x += vx * 0.035f;
-                    aimTargetPos.y += vy * 0.02f;
-                    aimTargetPos.z += vz * 0.035f;
-                }
+        Vec3 adjusted = bestBonePos;
+        if (hitboxIdx == 0) adjusted.y += 0.03f; // Flu Head offset (0x3317b4)
+        static Vec3 s_emaVel = {0, 0, 0};
+        double vdt = nowT - s_trackLastTime;
+        if (s_trackTarget != bestTarget || !(vdt < 0.15)) {
+            s_emaVel = (Vec3){0, 0, 0};
+        } else if (vdt > 0.001 && vdt < 0.15) {
+            float vx = (adjusted.x - s_trackLastPos.x) / (float)vdt;
+            float vy = (adjusted.y - s_trackLastPos.y) / (float)vdt;
+            float vz = (adjusted.z - s_trackLastPos.z) / (float)vdt;
+            float speed2 = vx*vx + vy*vy + vz*vz;
+            if (!isfinite(speed2) || speed2 > 324.0f) {
+                s_emaVel = (Vec3){0, 0, 0};
+            } else {
+                s_emaVel.x = 0.6f * vx + 0.4f * s_emaVel.x;
+                s_emaVel.y = 0.6f * vy + 0.4f * s_emaVel.y;
+                s_emaVel.z = 0.6f * vz + 0.4f * s_emaVel.z;
             }
         }
         s_trackTarget = bestTarget;
-        s_trackLastPos = bestBonePos;
+        s_trackLastPos = adjusted;
         s_trackLastTime = nowT;
+
+        float predScale = (vdt > 0.001 && vdt < 0.06) ? (float)vdt : 0.025f;
+        if (predScale > 0.04f) predScale = 0.04f;
+        if (predScale < 0.016f) predScale = 0.016f;
+        Vec3 aimTargetPos = {
+            adjusted.x + s_emaVel.x * predScale,
+            adjusted.y + s_emaVel.y * predScale,
+            adjusted.z + s_emaVel.z * predScale
+        };
 
         Vec3 aimOrigin = camPos;
         void *localHeadTF = fn_GetHeadTF ? fn_GetHeadTF(local) : NULL;
@@ -2229,7 +2068,10 @@ static BOOL g_lastInstLoot = NO;
             Vec3 lh = {0};
             if (get_tf_pos(localHeadTF, &lh)) aimOrigin = lh;
         }
-        Quat targetQ = look_rotation(aimOrigin, aimTargetPos);
+        FluoriteQuat fq = fluorite_aim_look_rotation(
+            (FluoriteVec3){aimOrigin.x, aimOrigin.y, aimOrigin.z},
+            (FluoriteVec3){aimTargetPos.x, aimTargetPos.y, aimTargetPos.z});
+        Quat targetQ = { fq.x, fq.y, fq.z, fq.w };
         if (aimMethod == 1) {
             BOOL firing = fn_IsFiring ? fn_IsFiring(local) : NO;
             if (firing) {
@@ -2244,11 +2086,13 @@ static BOOL g_lastInstLoot = NO;
             }
         } else {
             float dt = (float)(link.targetTimestamp - link.timestamp);
-            if (!isfinite(dt) || dt <= 0.0f || dt > 0.1f) dt = 1.0f / 30.0f;
+            if (!isfinite(dt) || dt <= 0.0f || dt > 0.1f) dt = 1.0f / 60.0f;
             if (aimSmooth > 0.01f && (orig_GetAimRotation || fn_GetAimRotation)) {
                 float t = 1.0f - powf(fminf(0.99f, aimSmooth), dt * 60.0f);
                 Quat curQ = orig_GetAimRotation ? orig_GetAimRotation(local, NULL) : fn_GetAimRotation(local);
-                targetQ = quat_slerp(curQ, targetQ, t);
+                FluoriteQuat sq = fluorite_aim_slerp(
+                    (FluoriteQuat){curQ.x, curQ.y, curQ.z, curQ.w}, fq, t);
+                targetQ = (Quat){ sq.x, sq.y, sq.z, sq.w };
             }
             g_hookAimLocal = local;
             g_hookAimQuat = targetQ;
