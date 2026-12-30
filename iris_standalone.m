@@ -369,7 +369,7 @@ static BOOL resolve_il2cpp(void) {
     if (clsEvt && p_il2cpp_class_get_method_from_name) {
         const char *repNames[2] = { "LogReportCheat", "LogReportCheatInHistory" };
         for (int i = 0; i < 2; i++) {
-            for (int argc = 0; argc <= 4; argc++) {
+            for (int argc = 0; argc <= 12; argc++) {
                 void *mRep = p_il2cpp_class_get_method_from_name(clsEvt, repNames[i], argc);
                 if (mRep && *(void **)mRep && *(void **)mRep != (void *)hook_noop_void) {
                     *(void **)mRep = (void *)hook_noop_void;
