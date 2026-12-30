@@ -20,14 +20,14 @@ static void hook_setNeedUUIDBlock(id self, SEL _cmd, id block) {
     // No-op
 }
 
-static void (*orig_setContinueAuth)(id, SEL, void (^)(void)) = NULL;
-static void hook_setContinueAuth(id self, SEL _cmd, void (^block)(void)) {
-    if (orig_setContinueAuth) {
-        orig_setContinueAuth(self, _cmd, block);
+static void (*orig_setContinueBlock)(id, SEL, void (^)(void)) = NULL;
+static void hook_setContinueBlock(id self, SEL _cmd, void (^block)(void)) {
+    if (orig_setContinueBlock) {
+        orig_setContinueBlock(self, _cmd, block);
     }
     if (block) {
         void (^copiedBlock)(void) = [block copy];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             copiedBlock();
         });
     }
@@ -76,19 +76,19 @@ static void init_mindze_bypass(void) {
         unsigned int classCount = 0;
         Class *classes = objc_copyClassList(&classCount);
         SEL selNeedUUID = sel_registerName("setNeedUUIDBlock:");
-        SEL selContAuth = sel_registerName("setContinueAuth:");
+        SEL selContBlock = sel_registerName("setContinueBlock:");
         for (unsigned int i = 0; i < classCount; i++) {
             Class cls = classes[i];
             Method mUUID = class_getInstanceMethod(cls, selNeedUUID);
             if (mUUID) {
                 method_setImplementation(mUUID, (IMP)hook_setNeedUUIDBlock);
             }
-            Method mCont = class_getInstanceMethod(cls, selContAuth);
+            Method mCont = class_getInstanceMethod(cls, selContBlock);
             if (mCont) {
-                if (!orig_setContinueAuth) {
-                    orig_setContinueAuth = (void (*)(id, SEL, void (^)(void)))method_getImplementation(mCont);
+                if (!orig_setContinueBlock) {
+                    orig_setContinueBlock = (void (*)(id, SEL, void (^)(void)))method_getImplementation(mCont);
                 }
-                method_setImplementation(mCont, (IMP)hook_setContinueAuth);
+                method_setImplementation(mCont, (IMP)hook_setContinueBlock);
             }
         }
         if (classes) free(classes);
