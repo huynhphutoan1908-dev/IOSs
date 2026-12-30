@@ -1636,7 +1636,17 @@ static BOOL g_lastInstLoot = NO;
         local = NULL;
     }
 
+    static void *s_lastGoodCam = NULL;
+    static int s_camMiss = 0;
     void *cam = resolve_camera_safe(g_diagMatch && local && ((s_camTick++ % 120) == 0));
+    if (cam) {
+        s_lastGoodCam = cam;
+        s_camMiss = 0;
+    } else if (g_diagMatch && local && is_unity_alive(s_lastGoodCam) && ++s_camMiss <= 5) {
+        cam = s_lastGoodCam;
+    } else {
+        s_lastGoodCam = NULL;
+    }
     g_diagCam = (cam != NULL);
     CGFloat sw = g_espView.bounds.size.width;
     CGFloat sh = g_espView.bounds.size.height;
@@ -1693,7 +1703,12 @@ static BOOL g_lastInstLoot = NO;
     if (g_diagMatch && local && (espOn || aimOn)) {
         if ((s_listTick++ % 8) == 0 || s_cachedPCount == 0) {
             BOOL allowFb = ((s_findTick++ % 15) == 0);
-            s_cachedPCount = collect_players_safe(match, s_cachedPlayers, 100, allowFb);
+            void *fresh[100];
+            int freshN = collect_players_safe(match, fresh, 100, allowFb);
+            if (freshN > 0) {
+                memcpy(s_cachedPlayers, fresh, (size_t)freshN * sizeof(void *));
+                s_cachedPCount = freshN;
+            }
         }
         for (int i = 0; i < s_cachedPCount; i++) {
             if (is_unity_alive(s_cachedPlayers[i])) players[pCount++] = s_cachedPlayers[i];
@@ -1762,16 +1777,20 @@ static BOOL g_lastInstLoot = NO;
     }
 
     static BOOL g_hasActiveLayers = NO;
+    static int s_missFrames = 0;
     if (!cam || !local || !g_diagMatch) {
-        if (g_hasActiveLayers) {
+        if (++s_missFrames >= 5 && g_hasActiveLayers) {
             [g_espView beginFrameWithWidth:(float)sw height:(float)sh];
             [g_espView endFrameAndRender];
             g_hasActiveLayers = NO;
         }
-        __atomic_store_n(&g_hookAimPending, 0, __ATOMIC_RELEASE);
-        g_hookAimLocal = NULL;
+        if (s_missFrames >= 5) {
+            __atomic_store_n(&g_hookAimPending, 0, __ATOMIC_RELEASE);
+            g_hookAimLocal = NULL;
+        }
         return;
     }
+    s_missFrames = 0;
 
     BOOL espBox = g_cfgShadow[0x5f19aa] != 0;
     BOOL espLine = g_cfgShadow[0x5f19a9] != 0;
@@ -1930,7 +1949,6 @@ static BOOL g_lastInstLoot = NO;
     for (int i = 0; i < pCount; i++) {
         void *p = players[i];
         if (!p || p == local) continue;
-        if (fn_GetIsAvatarInitialized && !fn_GetIsAvatarInitialized(p)) continue;
         if (fn_IsLocalPlayer && fn_IsLocalPlayer(p)) continue;
         if (fn_IsLocalTeammate && fn_IsLocalTeammate(p)) continue;
         if (fn_FacadeIsLocalTeammate && fn_FacadeIsLocalTeammate(p)) continue;
