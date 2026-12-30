@@ -17,28 +17,25 @@ static void hook_performAuthorized(id self, SEL _cmd, id arg1, void (^work)(void
 }
 
 static void hook_startAuthorization2(id self, SEL _cmd, id arg1, id onRevoked) {
-    // No-op
+    if (arg1) {
+        void (^cb)(void) = [arg1 copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            cb();
+        });
+    }
 }
 
 static void hook_startAuthorization3(id self, SEL _cmd, id arg1, id onRevoked, id onTerminal) {
-    // No-op
+    if (arg1) {
+        void (^cb)(void) = [arg1 copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            cb();
+        });
+    }
 }
 
 static void hook_setNeedUUIDBlock(id self, SEL _cmd, id block) {
     // No-op
-}
-
-static void (*orig_setContinueAuth)(id, SEL, void (^)(void)) = NULL;
-static void hook_setContinueAuth(id self, SEL _cmd, void (^block)(void)) {
-    if (orig_setContinueAuth) {
-        orig_setContinueAuth(self, _cmd, block);
-    }
-    if (block) {
-        void (^copiedBlock)(void) = [block copy];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            copiedBlock();
-        });
-    }
 }
 
 static void (*orig_presentVC)(id, SEL, UIViewController *, BOOL, void (^)(void)) = NULL;
@@ -90,17 +87,10 @@ static void init_mindze_bypass(void) {
         unsigned int classCount = 0;
         Class *classes = objc_copyClassList(&classCount);
         SEL selNeedUUID = sel_registerName("setNeedUUIDBlock:");
-        SEL selContAuth = sel_registerName("setContinueAuth:");
         for (unsigned int i = 0; i < classCount; i++) {
-            Class cls = classes[i];
-            Method mUUID = class_getInstanceMethod(cls, selNeedUUID);
+            Method mUUID = class_getInstanceMethod(classes[i], selNeedUUID);
             if (mUUID) {
                 method_setImplementation(mUUID, (IMP)hook_setNeedUUIDBlock);
-            }
-            Method mCont = class_getInstanceMethod(cls, selContAuth);
-            if (mCont && !orig_setContinueAuth) {
-                orig_setContinueAuth = (void (*)(id, SEL, void (^)(void)))method_getImplementation(mCont);
-                method_setImplementation(mCont, (IMP)hook_setContinueAuth);
             }
         }
         if (classes) free(classes);
