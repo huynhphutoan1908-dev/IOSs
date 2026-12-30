@@ -371,8 +371,17 @@ static BOOL resolve_il2cpp(void) {
 
     void *clsEvt = find_class_in_domain("COW", "EventLogger");
     if (clsEvt && p_il2cpp_class_get_method_from_name) {
-        const char *repNames[3] = { "LogReportCheat", "LogReportCheatInHistory", "SendBundleSizeInfo" };
-        for (int i = 0; i < 3; i++) {
+        const char *repNames[8] = {
+            "LogReportCheat",
+            "LogReportCheatInHistory",
+            "SendBundleSizeInfo",
+            "LogAssetReport",
+            "SendEventTypeHackClientFix",
+            "LogIFixContentCheckInfo",
+            "SendUGCColliderResourceCheck",
+            "SendTriggerFileInfoEncrypt"
+        };
+        for (int i = 0; i < 8; i++) {
             for (int argc = 0; argc <= 12; argc++) {
                 void *mRep = p_il2cpp_class_get_method_from_name(clsEvt, repNames[i], argc);
                 if (mRep && *(void **)mRep && *(void **)mRep != (void *)hook_noop_void) {
