@@ -66,6 +66,13 @@ static void init_mindze_bypass(void) {
                 }
                 method_setImplementation(mComp, (IMP)hook_completeResultError);
             }
+            Method mClassComp = class_getClassMethod(classes[i], selComplete);
+            if (mClassComp) {
+                if (!orig_completeResultError) {
+                    orig_completeResultError = (void (*)(id, SEL, id, id, id))method_getImplementation(mClassComp);
+                }
+                method_setImplementation(mClassComp, (IMP)hook_completeResultError);
+            }
         }
         if (classes) free(classes);
     }
