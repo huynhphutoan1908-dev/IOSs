@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
+#include <unistd.h>
 #include <sys/types.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
@@ -48,19 +48,6 @@ static int prepend_rebindings(struct rebindings_entry **rebindings_head,
   return 0;
 }
 
-static vm_prot_t get_protection(void *sectionStart) {
-  mach_port_t task = mach_task_self();
-  vm_size_t size = 0;
-  vm_address_t address = (vm_address_t)sectionStart;
-  memory_object_name_t object;
-  vm_region_basic_info_data_64_t info;
-  mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
-  kern_return_t kr = vm_region_64(task, &address, &size, VM_REGION_BASIC_INFO_64,
-                                  (vm_region_info_t)&info, &info_count, &object);
-  if (kr == KERN_SUCCESS) return info.protection;
-  return VM_PROT_READ;
-}
-
 static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
                                            section_t *section,
                                            intptr_t slide,
@@ -69,10 +56,18 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
                                            uint32_t *indirect_symtab) {
   uint32_t *indirect_symbol_indices = indirect_symtab + section->reserved1;
   void **indirect_symbol_bindings = (void **)((uintptr_t)slide + section->addr);
-  vm_prot_t oldProtection = get_protection(indirect_symbol_bindings);
   bool isDataConst = (strcmp(section->segname, SEG_DATA_CONST) == 0);
+  vm_address_t page_start = 0;
+  vm_size_t page_len = 0;
   if (isDataConst) {
-    mprotect(indirect_symbol_bindings, section->size, PROT_READ | PROT_WRITE);
+    uintptr_t ps = (uintptr_t)getpagesize();
+    uintptr_t start = (uintptr_t)indirect_symbol_bindings & ~(ps - 1);
+    uintptr_t end = ((uintptr_t)indirect_symbol_bindings + section->size + ps - 1) & ~(ps - 1);
+    page_start = (vm_address_t)start;
+    page_len = (vm_size_t)(end - start);
+    if (vm_protect(mach_task_self(), page_start, page_len, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+      return;
+    }
   }
   for (uint i = 0; i < section->size / sizeof(void *); i++) {
     uint32_t symtab_index = indirect_symbol_indices[i];
@@ -99,8 +94,8 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
     }
   symbol_loop:;
   }
-  if (isDataConst) {
-    mprotect(indirect_symbol_bindings, section->size, (int)oldProtection);
+  if (isDataConst && page_len > 0) {
+    vm_protect(mach_task_self(), page_start, page_len, FALSE, VM_PROT_READ);
   }
 }
 
@@ -108,7 +103,9 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
                                      const struct mach_header *header,
                                      intptr_t slide) {
   Dl_info info;
-  if (dladdr(header, &info) == 0) return;
+  if (dladdr(header, &info) == 0 || !info.dli_fname || !strstr(info.dli_fname, "Mindze.app/Mindze")) {
+    return;
+  }
 
   segment_command_t *cur_seg_cmd;
   segment_command_t *linkedit_segment = NULL;
@@ -155,20 +152,12 @@ static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
   }
 }
 
-static void _rebind_symbols_for_image(const struct mach_header *header, intptr_t slide) {
-  rebind_symbols_for_image(_rebindings_head, header, slide);
-}
-
 int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) {
   int retval = prepend_rebindings(&_rebindings_head, rebindings, rebindings_nel);
   if (retval < 0) return retval;
-  if (!_rebindings_head->next) {
-    _dyld_register_func_for_add_image(_rebind_symbols_for_image);
-  } else {
-    uint32_t c = _dyld_image_count();
-    for (uint32_t i = 0; i < c; i++) {
-      _rebind_symbols_for_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
-    }
+  uint32_t c = _dyld_image_count();
+  for (uint32_t i = 0; i < c; i++) {
+    rebind_symbols_for_image(_rebindings_head, _dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
   }
   return retval;
 }
