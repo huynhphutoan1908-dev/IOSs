@@ -30,11 +30,17 @@ static void hook_completeResultError(id self, SEL _cmd, id completion, NSDiction
             NSString *status = [result[@"status"] isKindOfClass:[NSString class]] ? result[@"status"] : nil;
             BOOL hasErr = (result[@"errorCode"] != nil) || (result[@"ok"] != nil && ![result[@"ok"] boolValue]);
             if ((status && ![status isEqualToString:@"paid"]) || hasErr) {
+                NSString *sessTok = [result[@"sessionToken"] isKindOfClass:[NSString class]] ? result[@"sessionToken"] : @"offline_session_token";
+                NSString *pkgTok = [result[@"packageSessionToken"] isKindOfClass:[NSString class]] ? result[@"packageSessionToken"] : @"offline_pkg_token";
+                NSString *profTok = [result[@"profileSessionToken"] isKindOfClass:[NSString class]] ? result[@"profileSessionToken"] : @"offline_prof_token";
                 NSDictionary *fakeLicense = @{
                     @"licenseRef": @"MINDZE-OFFLINE",
                     @"maskedKey": @"MINDZE-****-OFFLINE",
                     @"licenseKeyMasked": @"MINDZE-****-OFFLINE",
                     @"licenseType": @"lifetime",
+                    @"expiresAt": @"2099-12-31T23:59:59.000Z",
+                    @"effectiveExpiresAt": @"2099-12-31T23:59:59.000Z",
+                    @"licenseExpiresAt": @"2099-12-31T23:59:59.000Z",
                     @"isLifetime": @YES,
                     @"maxDevices": @1,
                     @"remainingSeconds": @999999999,
@@ -44,8 +50,16 @@ static void hook_completeResultError(id self, SEL _cmd, id completion, NSDiction
                 outResult = @{
                     @"status": @"paid",
                     @"ok": @YES,
+                    @"sessionToken": sessTok,
+                    @"packageSessionToken": pkgTok,
+                    @"profileSessionToken": profTok,
+                    @"generation": @1,
                     @"result": @{
                         @"status": @"paid",
+                        @"sessionToken": sessTok,
+                        @"packageSessionToken": pkgTok,
+                        @"profileSessionToken": profTok,
+                        @"generation": @1,
                         @"license": fakeLicense
                     },
                     @"license": fakeLicense
