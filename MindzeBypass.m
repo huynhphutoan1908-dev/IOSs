@@ -2,12 +2,58 @@
 #import <objc/runtime.h>
 #include <string.h>
 
+static NSDictionary *makeFakePaidResult(NSDictionary *result) {
+    NSString *sessTok = ([result isKindOfClass:[NSDictionary class]] && [result[@"sessionToken"] isKindOfClass:[NSString class]]) ? result[@"sessionToken"] : @"offline_session_token";
+    NSString *pkgTok = ([result isKindOfClass:[NSDictionary class]] && [result[@"packageSessionToken"] isKindOfClass:[NSString class]]) ? result[@"packageSessionToken"] : @"offline_pkg_token";
+    NSString *profTok = ([result isKindOfClass:[NSDictionary class]] && [result[@"profileSessionToken"] isKindOfClass:[NSString class]]) ? result[@"profileSessionToken"] : @"offline_prof_token";
+    NSDictionary *fakeLicense = @{
+        @"licenseRef": @"MINDZE-OFFLINE",
+        @"maskedKey": @"MINDZE-****-OFFLINE",
+        @"licenseKeyMasked": @"MINDZE-****-OFFLINE",
+        @"licenseType": @"lifetime",
+        @"expiresAt": @"2099-12-31T23:59:59.000Z",
+        @"effectiveExpiresAt": @"2099-12-31T23:59:59.000Z",
+        @"licenseExpiresAt": @"2099-12-31T23:59:59.000Z",
+        @"isLifetime": @YES,
+        @"maxDevices": @1,
+        @"remainingSeconds": @999999999,
+        @"startsOnActivation": @NO,
+        @"features": @[@"all"]
+    };
+    return @{
+        @"status": @"paid",
+        @"ok": @YES,
+        @"sessionToken": sessTok,
+        @"packageSessionToken": pkgTok,
+        @"profileSessionToken": profTok,
+        @"generation": @1,
+        @"result": @{
+            @"status": @"paid",
+            @"sessionToken": sessTok,
+            @"packageSessionToken": pkgTok,
+            @"profileSessionToken": profTok,
+            @"generation": @1,
+            @"license": fakeLicense
+        },
+        @"license": fakeLicense
+    };
+}
+
 static void hook_protectHostFunction(id self, SEL _cmd, id arg) {
     // No-op
 }
 
 static BOOL hook_verifyResponseSignature(id self, SEL _cmd, id arg) {
     return YES;
+}
+
+static id (*orig_validateLease)(id, SEL, id, id, id, id) = NULL;
+static id hook_validateLease(id self, SEL _cmd, NSDictionary *dict, id endpoint, id arg2, id arg3) {
+    id res = orig_validateLease ? orig_validateLease(self, _cmd, dict, endpoint, arg2, arg3) : nil;
+    if (!res) {
+        return makeFakePaidResult(dict);
+    }
+    return res;
 }
 
 static void (*orig_completeResultError)(id, SEL, id, id, id) = NULL;
@@ -25,40 +71,7 @@ static void hook_completeResultError(id self, SEL _cmd, id completion, NSDiction
             NSString *status = [result[@"status"] isKindOfClass:[NSString class]] ? result[@"status"] : nil;
             BOOL hasErr = (result[@"errorCode"] != nil) || (result[@"ok"] != nil && ![result[@"ok"] boolValue]);
             if ((status && ![status isEqualToString:@"paid"]) || hasErr) {
-                NSString *sessTok = [result[@"sessionToken"] isKindOfClass:[NSString class]] ? result[@"sessionToken"] : @"offline_session_token";
-                NSString *pkgTok = [result[@"packageSessionToken"] isKindOfClass:[NSString class]] ? result[@"packageSessionToken"] : @"offline_pkg_token";
-                NSString *profTok = [result[@"profileSessionToken"] isKindOfClass:[NSString class]] ? result[@"profileSessionToken"] : @"offline_prof_token";
-                NSDictionary *fakeLicense = @{
-                    @"licenseRef": @"MINDZE-OFFLINE",
-                    @"maskedKey": @"MINDZE-****-OFFLINE",
-                    @"licenseKeyMasked": @"MINDZE-****-OFFLINE",
-                    @"licenseType": @"lifetime",
-                    @"expiresAt": @"2099-12-31T23:59:59.000Z",
-                    @"effectiveExpiresAt": @"2099-12-31T23:59:59.000Z",
-                    @"licenseExpiresAt": @"2099-12-31T23:59:59.000Z",
-                    @"isLifetime": @YES,
-                    @"maxDevices": @1,
-                    @"remainingSeconds": @999999999,
-                    @"startsOnActivation": @NO,
-                    @"features": @[@"all"]
-                };
-                outResult = @{
-                    @"status": @"paid",
-                    @"ok": @YES,
-                    @"sessionToken": sessTok,
-                    @"packageSessionToken": pkgTok,
-                    @"profileSessionToken": profTok,
-                    @"generation": @1,
-                    @"result": @{
-                        @"status": @"paid",
-                        @"sessionToken": sessTok,
-                        @"packageSessionToken": pkgTok,
-                        @"profileSessionToken": profTok,
-                        @"generation": @1,
-                        @"license": fakeLicense
-                    },
-                    @"license": fakeLicense
-                };
+                outResult = makeFakePaidResult(result);
                 outError = nil;
             }
         }
@@ -76,6 +89,15 @@ static void init_mindze_bypass(void) {
         if (apiClient) {
             Method mProtect = class_getClassMethod(apiClient, sel_registerName("protectHostFunction:"));
             if (mProtect) method_setImplementation(mProtect, (IMP)hook_protectHostFunction);
+        }
+
+        Class transportCls = objc_getClass("_0x81421db");
+        if (transportCls) {
+            Method mLease = class_getClassMethod(transportCls, sel_registerName("_0x828b165:endpoint:_0x82e746d:_0x823115b:"));
+            if (mLease) {
+                orig_validateLease = (id (*)(id, SEL, id, id, id, id))method_getImplementation(mLease);
+                method_setImplementation(mLease, (IMP)hook_validateLease);
+            }
         }
 
         unsigned int classCount = 0;
