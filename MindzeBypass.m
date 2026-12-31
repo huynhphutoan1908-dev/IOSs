@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <mach-o/dyld.h>
 #include <stdint.h>
 
@@ -18,22 +20,18 @@ static void unlockAuthGlobals(void) {
 
 static void (*orig_setActivateBlock)(id, SEL, id) = NULL;
 static void hook_setActivateBlock(id self, SEL _cmd, id block) {
-    __weak id weakSelf = self;
+    __weak UIView *weakSelf = (UIView *)self;
     void (^wrappedBlock)(id) = ^(id keyArg) {
-        unlockAuthGlobals();
-        Ivar contIvar = class_getInstanceVariable([weakSelf class], "_continueBlock");
-        if (contIvar) {
-            void (^contBlock)(void) = object_getIvar(weakSelf, contIvar);
-            if (contBlock) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    contBlock();
-                });
-                return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            unlockAuthGlobals();
+            Class flowCls = objc_getClass("_0x8131626");
+            if (flowCls) {
+                ((void (*)(id, SEL))objc_msgSend)(flowCls, sel_registerName("_0x82b5b95"));
             }
-        }
-        if (block) {
-            ((void (^)(id))block)(keyArg);
-        }
+            if (weakSelf) {
+                [weakSelf removeFromSuperview];
+            }
+        });
     };
     if (orig_setActivateBlock) {
         orig_setActivateBlock(self, _cmd, [wrappedBlock copy]);
