@@ -18,13 +18,8 @@ static void hook_completeResultError(id self, SEL _cmd, id completion, NSDiction
     if ([result isKindOfClass:[NSDictionary class]]) {
         BOOL isTransportOrConfig = (
             result[@"serverPublicKey"] != nil ||
-            result[@"publicKey"] != nil ||
             result[@"transportSessionId"] != nil ||
-            result[@"sessionId"] != nil ||
-            result[@"config"] != nil ||
-            result[@"screens"] != nil ||
-            result[@"challenge"] != nil ||
-            result[@"nonce"] != nil
+            result[@"screens"] != nil
         );
         if (!isTransportOrConfig) {
             NSString *status = [result[@"status"] isKindOfClass:[NSString class]] ? result[@"status"] : nil;
