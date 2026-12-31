@@ -1,16 +1,13 @@
 #import <Foundation/Foundation.h>
-#import <Security/Security.h>
 #import <objc/runtime.h>
 #include <string.h>
-#include "fishhook.h"
 
 static void hook_protectHostFunction(id self, SEL _cmd, id arg) {
     // No-op
 }
 
-static Boolean (*orig_SecKeyVerifySignature)(SecKeyRef, SecKeyAlgorithm, CFDataRef, CFDataRef, CFErrorRef *) = NULL;
-static Boolean hook_SecKeyVerifySignature(SecKeyRef key, SecKeyAlgorithm algorithm, CFDataRef signedData, CFDataRef signature, CFErrorRef *error) {
-    return true;
+static BOOL hook_verifyResponseSignature(id self, SEL _cmd, id arg) {
+    return YES;
 }
 
 static void (*orig_completeResultError)(id, SEL, id, id, id) = NULL;
@@ -66,11 +63,6 @@ static void hook_completeResultError(id self, SEL _cmd, id completion, NSDiction
 __attribute__((constructor))
 static void init_mindze_bypass(void) {
     @autoreleasepool {
-        struct rebinding rebindings[] = {
-            {"SecKeyVerifySignature", (void *)hook_SecKeyVerifySignature, (void **)&orig_SecKeyVerifySignature}
-        };
-        rebind_symbols(rebindings, 1);
-
         Class apiClient = objc_getClass("APIClient");
         if (apiClient) {
             Method mProtect = class_getClassMethod(apiClient, sel_registerName("protectHostFunction:"));
@@ -80,9 +72,16 @@ static void init_mindze_bypass(void) {
         unsigned int classCount = 0;
         Class *classes = objc_copyClassList(&classCount);
         SEL selComplete = sel_registerName("complete:result:error:");
+        SEL selVerifySig = sel_registerName("_0x82807a0:");
         for (unsigned int i = 0; i < classCount; i++) {
             const char *img = class_getImageName(classes[i]);
             if (!img || !strstr(img, "Mindze")) continue;
+
+            Method mSigInst = class_getInstanceMethod(classes[i], selVerifySig);
+            if (mSigInst) method_setImplementation(mSigInst, (IMP)hook_verifyResponseSignature);
+            Method mSigCls = class_getClassMethod(classes[i], selVerifySig);
+            if (mSigCls) method_setImplementation(mSigCls, (IMP)hook_verifyResponseSignature);
+
             Method mComp = class_getInstanceMethod(classes[i], selComplete);
             if (mComp) {
                 if (!orig_completeResultError) {

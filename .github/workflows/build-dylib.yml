@@ -15,8 +15,8 @@ jobs:
         run: |
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
           clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
-            -shared -fobjc-arc -framework Foundation -framework UIKit -framework Security \
-            MindzeBypass.m fishhook.c -o MindzeBypass.dylib
+            -shared -fobjc-arc -framework Foundation \
+            MindzeBypass.m -o MindzeBypass.dylib
 
       - name: Upload MindzeBypass.dylib
         uses: actions/upload-artifact@v4
